@@ -8,6 +8,7 @@ import {
   resetLoginBrowser
 } from '../services/douyin/cookie'
 import { refreshDouyinHandler } from '../services/douyin/client'
+import { clearDouyinRisk } from '../services/douyin/risk-alert'
 import { fetchBilibiliCookie } from '../services/bilibili/cookie'
 import { clearWbiCache } from '../services/bilibili/client'
 import { fetchKuaishouCookie } from '../services/kuaishou/cookie'
@@ -20,6 +21,7 @@ export function registerSettingsIpc(): void {
     // 更新 cookie 时刷新抖音客户端
     if (key === 'douyin_cookie') {
       refreshDouyinHandler()
+      clearDouyinRisk()
     }
     if (key === 'bilibili_cookie') {
       clearWbiCache()

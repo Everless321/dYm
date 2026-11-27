@@ -14,6 +14,7 @@ import { emitPostDownloaded } from '../scripts/emit'
 import { track } from '../telemetry'
 import { getDownloadPath } from '../media'
 import { diagnoseUserPost } from '../douyin/client'
+import { recordDouyinRisk } from '../douyin/risk-alert'
 import { withOriginalVideo } from '../douyin/jingxuan'
 import { fetchUserPostPages } from '../douyin/user-post'
 import { downloadFromPool, lookupPool, sharePostList } from '../pool/share'
@@ -172,11 +173,13 @@ export async function startUserSync(
       // - status_code≠0 且 aweme_list 为空的合法 JSON
       if (postFilter.statusCode === null) {
         const detail = await diagnoseUserPost(user.sec_uid)
+        recordDouyinRisk(detail)
         throw new Error(
           `抖音接口没有返回有效 JSON（${detail}），多半是被风控拦截，请重新登录后重试`
         )
       }
       if (postFilter.statusCode !== 0) {
+        recordDouyinRisk(`抖音接口返回 status_code=${postFilter.statusCode}`)
         throw new Error(
           `抖音接口返回 status_code=${postFilter.statusCode}，通常是 Cookie 失效或触发风控，请重新登录后重试`
         )

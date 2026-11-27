@@ -5,6 +5,7 @@ import { blockCustomProtocols } from '../../utils/block-protocols'
 import { getBrowserUserAgent } from '../../utils/user-agent'
 import { applyClientHints, installClientHintHeaders } from './client-hints'
 import { getDeviceProfile } from './device'
+import { recordDouyinRisk } from './risk-alert'
 
 /**
  * 在真实抖音页面里发接口请求。
@@ -157,6 +158,7 @@ async function readBizParams(
     if (found) return JSON.parse(found) as { params: string; uifid: string | null }
     await new Promise((resolve) => setTimeout(resolve, SAMPLE_POLL_MS))
   }
+  recordDouyinRisk('页面未发出可取样请求（可能触发验证码或 Cookie 失效）')
   throw new Error('抖音页面未发出可取样的请求，可能是 Cookie 已失效，请重新登录')
 }
 
@@ -296,13 +298,17 @@ export async function fetchGuarded(
       const hint = response.text?.includes('ArgusSecurityPlugin')
         ? '（接口被抖音安全策略拦截）'
         : ''
-      throw new Error(`抖音接口返回异常 ${response.status}${hint}：${response.text || '空响应'}`)
+      const message = `抖音接口返回异常 ${response.status}${hint}：${response.text || '空响应'}`
+      recordDouyinRisk(message)
+      throw new Error(message)
     }
 
     const statusCode = Number(response.data.status_code ?? 0)
     if (statusCode !== 0) {
       const message = String(response.data.status_msg ?? '未知错误')
-      throw new Error(`抖音接口报错 status_code=${statusCode}：${message}`)
+      const fullMessage = `抖音接口报错 status_code=${statusCode}：${message}`
+      recordDouyinRisk(fullMessage)
+      throw new Error(fullMessage)
     }
 
     return response.data

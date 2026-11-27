@@ -40,6 +40,7 @@ export function Sidebar({ developerMode }: SidebarProps): React.JSX.Element {
   const liveCount = liveIds?.size ?? 0
   const [unanalyzedCount, setUnanalyzedCount] = useState<number | null>(null)
   const [cookieConfigured, setCookieConfigured] = useState<boolean | null>(null)
+  const [riskStatus, setRiskStatus] = useState<DouyinRiskStatus | null>(null)
   const [quickAddOpen, setQuickAddOpen] = useState(false)
   const [appVersion, setAppVersion] = useState('')
 
@@ -54,7 +55,8 @@ export function Sidebar({ developerMode }: SidebarProps): React.JSX.Element {
       window.api.analysis.getUnanalyzedCount().then(setUnanalyzedCount),
       window.api.settings
         .get('douyin_cookie')
-        .then((cookie) => setCookieConfigured(Boolean(cookie)))
+        .then((cookie) => setCookieConfigured(Boolean(cookie))),
+      window.api.douyin.getRiskStatus().then(setRiskStatus)
     ]).catch(() => undefined)
 
     const unsubscribeSync = window.api.sync.onProgress((progress) => {
@@ -81,10 +83,12 @@ export function Sidebar({ developerMode }: SidebarProps): React.JSX.Element {
         .then(setUnanalyzedCount)
         .catch(() => undefined)
     })
+    const unsubscribeRisk = window.api.douyin.onRiskUpdated(setRiskStatus)
     return () => {
       unsubscribeSync()
       unsubscribeLive()
       unsubscribeAnalysis()
+      unsubscribeRisk()
     }
   }, [])
 
@@ -231,10 +235,31 @@ export function Sidebar({ developerMode }: SidebarProps): React.JSX.Element {
                 label={cookieConfigured ? 'Cookie 已配置' : 'Cookie 未配置'}
               />
             )}
+            {riskStatus && riskStatus.count > 0 && (
+              <div className="flex items-center justify-between gap-2">
+                <Link
+                  to="/settings/account"
+                  title={riskStatus.lastReason || '点击前往账号设置进行浏览器复位'}
+                  className="flex min-w-0 flex-1 items-center gap-2 font-medium text-[var(--danger)] hover:underline"
+                >
+                  <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--danger)]" />
+                  <span className="truncate">风控提醒 · {riskStatus.count} 次</span>
+                </Link>
+                <button
+                  type="button"
+                  onClick={() => void window.api.douyin.clearRiskStatus().catch(() => undefined)}
+                  title="清空本次风控提醒"
+                  className="shrink-0 text-[11px] text-[var(--text-tertiary)] hover:text-[var(--text-primary)]"
+                >
+                  清空
+                </button>
+              </div>
+            )}
             {syncingCount === 0 &&
               liveCount === 0 &&
               unanalyzedCount === 0 &&
-              cookieConfigured === true && (
+              cookieConfigured === true &&
+              !(riskStatus && riskStatus.count > 0) && (
                 <span className="text-[var(--text-tertiary)]">暂无待处理事项</span>
               )}
           </div>

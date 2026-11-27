@@ -8,6 +8,7 @@ import { applyClientHints, installClientHintHeaders } from './client-hints'
 import { commitDeviceProfile, createMachineProfile, getDeviceProfile } from './device'
 import { closePage } from './page'
 import { dedupeCookies } from './cookie-dedupe'
+import { clearDouyinRisk } from './risk-alert'
 import { userAgentOf } from 'polydl'
 
 // Cookie 刷新状态
@@ -93,6 +94,7 @@ export async function fetchDouyinCookie(): Promise<string> {
         if (candidate) commitDeviceProfile(candidate)
         setSetting('douyin_cookie', cookieString)
         refreshDouyinHandler()
+        clearDouyinRisk()
         lastRefreshTime = Date.now()
 
         resolve(cookieString)
@@ -228,6 +230,7 @@ export async function resetLoginBrowser(): Promise<void> {
   await ses.clearCache()
   setSetting('douyin_cookie', '')
   refreshDouyinHandler()
+  clearDouyinRisk()
   lastRefreshTime = 0
   console.log('[Cookie] 已复位登录浏览器，需重新登录')
 }

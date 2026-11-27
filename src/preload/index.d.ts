@@ -69,10 +69,19 @@ declare global {
     id: string
   }
 
+  interface DouyinRiskStatus {
+    count: number
+    lastAt: number | null
+    lastReason: string | null
+  }
+
   interface DouyinAPI {
     getUserProfile: (url: string) => Promise<UserProfile>
     getSecUserId: (url: string) => Promise<string>
     parseUrl: (url: string) => Promise<LinkParseResult>
+    getRiskStatus: () => Promise<DouyinRiskStatus>
+    clearRiskStatus: () => Promise<DouyinRiskStatus>
+    onRiskUpdated: (callback: (status: DouyinRiskStatus) => void) => () => void
   }
 
   interface DbUser {

@@ -60,7 +60,15 @@ const douyinAPI = {
     ipcRenderer.invoke('douyin:getUserProfile', url),
   getSecUserId: (url: string): Promise<string> => ipcRenderer.invoke('douyin:getSecUserId', url),
   parseUrl: (url: string): Promise<{ type: 'user' | 'video' | 'unknown'; id: string }> =>
-    ipcRenderer.invoke('douyin:parseUrl', url)
+    ipcRenderer.invoke('douyin:parseUrl', url),
+  getRiskStatus: (): Promise<DouyinRiskStatus> => ipcRenderer.invoke('douyin:getRiskStatus'),
+  clearRiskStatus: (): Promise<DouyinRiskStatus> => ipcRenderer.invoke('douyin:clearRiskStatus'),
+  onRiskUpdated: (callback: (status: DouyinRiskStatus) => void): (() => void) => {
+    const handler = (_event: Electron.IpcRendererEvent, status: DouyinRiskStatus): void =>
+      callback(status)
+    ipcRenderer.on('douyin:risk-updated', handler)
+    return () => ipcRenderer.removeListener('douyin:risk-updated', handler)
+  }
 }
 
 const userAPI = {

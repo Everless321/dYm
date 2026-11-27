@@ -4,6 +4,7 @@ import { existsSync } from 'fs'
 import { rm } from 'fs/promises'
 import {
   getAllUsers,
+  getPostsByUserIdAll,
   deleteUser,
   setUserShowInHome,
   updateUserSettings,
@@ -11,17 +12,21 @@ import {
   type UpdateUserSettingsInput
 } from '../database'
 import { fetchUserProfile, parseDouyinUrl, getSecUserId } from '../services/douyin/client'
+import { clearDouyinRisk, getDouyinRiskStatus } from '../services/douyin/risk-alert'
 import { addUserByUrl } from '../services/users/add'
 import { refreshUserProfile, getBatchRefreshDelay, sleep } from '../services/users/refresh'
 import { getDownloadPath } from '../services/media'
 import { stopUserSync, isUserSyncing } from '../services/download/syncer'
 import { getLiveOutputPath, stopLiveRecordingAndWait } from '../services/live/recorder'
+import { deleteCloudCopy } from '../services/storage/lifecycle'
 
 export function registerUserIpc(): void {
   // Douyin IPC handlers
   ipcMain.handle('douyin:getUserProfile', (_event, url: string) => fetchUserProfile(url))
   ipcMain.handle('douyin:getSecUserId', (_event, url: string) => getSecUserId(url))
   ipcMain.handle('douyin:parseUrl', (_event, url: string) => parseDouyinUrl(url))
+  ipcMain.handle('douyin:getRiskStatus', () => getDouyinRiskStatus())
+  ipcMain.handle('douyin:clearRiskStatus', () => clearDouyinRisk())
 
   // User IPC handlers
   ipcMain.handle('user:getAll', () => getAllUsers())
@@ -30,6 +35,10 @@ export function registerUserIpc(): void {
     // 先停掉进行中的同步 / 录制，再删库；否则同步线程会继续往已不存在的用户下写作品
     if (isUserSyncing(id)) stopUserSync(id)
     await stopLiveRecordingAndWait(id)
+    // 删库会级联删掉作品记录，启动时对象记录也会被清掉，之后云端副本就再也找不到了，必须先删
+    if (deleteFiles) {
+      for (const post of getPostsByUserIdAll(id)) await deleteCloudCopy(post.aweme_id)
+    }
     const result = deleteUser(id)
     if (deleteFiles && result) {
       // 作品目录与直播录像目录都删；异步 rm 避免几千个目录把主线程冻住
