@@ -9,7 +9,7 @@
  * 来分流——arm64 机器只取含 arm64 的条目，Intel 只取不含的，再在其中找 zip。
  * 所以一份 latest-mac.yml 里同时列出两个架构的文件即可。
  *
- * 用法：node merge-latest-mac.mjs <下载目录> <输出目录>
+ * 用法：node merge-latest-mac.mjs <下载目录> <输出目录> [清单文件名]
  * 下载目录形如 artifacts/dym-mac-arm64/、artifacts/dym-mac-x64/ …（每个 artifact 一个子目录）
  */
 import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'fs'
@@ -18,13 +18,11 @@ import { join } from 'path'
 // （`import yaml from 'js-yaml'` 在 5 上会报 does not provide an export named 'default'）
 import { dump, load } from 'js-yaml'
 
-const [inputDir, outputDir] = process.argv.slice(2)
+const [inputDir, outputDir, MANIFEST = 'latest-mac.yml'] = process.argv.slice(2)
 if (!inputDir || !outputDir) {
-  console.error('用法: node merge-latest-mac.mjs <下载目录> <输出目录>')
+  console.error('用法: node merge-latest-mac.mjs <下载目录> <输出目录> [清单文件名]')
   process.exit(1)
 }
-
-const MANIFEST = 'latest-mac.yml'
 
 const subDirs = readdirSync(inputDir, { withFileTypes: true })
   .filter((entry) => entry.isDirectory())
@@ -62,7 +60,7 @@ if (collisions.length > 0) {
 console.log(`已汇总 ${seen.size} 个产物到 ${outputDir}`)
 
 if (manifestPaths.length === 0) {
-  console.log('没有 latest-mac.yml，跳过合并')
+  console.log(`没有 ${MANIFEST}，跳过合并`)
   process.exit(0)
 }
 
@@ -70,14 +68,14 @@ const docs = manifestPaths.map((path) => ({ path, doc: load(readFileSync(path, '
 
 if (docs.length === 1) {
   copyFileSync(docs[0].path, join(outputDir, MANIFEST))
-  console.log(`只有一份 latest-mac.yml（${docs[0].path}），直接复制`)
+  console.log(`只有一份 ${MANIFEST}（${docs[0].path}），直接复制`)
   process.exit(0)
 }
 
 // 版本必须一致，否则说明产物来自不同的构建，合出来的清单会是错的
 const versions = [...new Set(docs.map((d) => d.doc.version))]
 if (versions.length > 1) {
-  console.error(`✖ latest-mac.yml 版本不一致：${versions.join(' / ')}`)
+  console.error(`✖ ${MANIFEST} 版本不一致：${versions.join(' / ')}`)
   process.exit(1)
 }
 

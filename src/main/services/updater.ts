@@ -1,6 +1,11 @@
 import { autoUpdater, UpdateInfo } from 'electron-updater'
 import { app, BrowserWindow, ipcMain } from 'electron'
 import { is } from '@electron-toolkit/utils'
+import { readFileSync } from 'fs'
+import { join } from 'path'
+
+const DEFAULT_GITHUB_OWNER = 'Everless321'
+const DEFAULT_GITHUB_REPO = 'dYm'
 
 export interface UpdateStatus {
   status: 'checking' | 'available' | 'not-available' | 'downloading' | 'downloaded' | 'error'
@@ -10,6 +15,43 @@ export interface UpdateStatus {
 }
 
 let mainWindow: BrowserWindow | null = null
+let updaterInitialized = false
+
+export function isNightlyVersion(version: string): boolean {
+  return /-nightly(\.|$)/.test(version)
+}
+
+function stripOptionalQuotes(value: string): string {
+  const trimmed = value.trim()
+  if (
+    (trimmed.startsWith("'") && trimmed.endsWith("'")) ||
+    (trimmed.startsWith('"') && trimmed.endsWith('"'))
+  ) {
+    return trimmed.slice(1, -1).trim()
+  }
+  return trimmed
+}
+
+export function parseGitHubRepoFromUpdateConfig(
+  yamlText: string
+): { owner: string; repo: string } | null {
+  const ownerMatch = yamlText.match(/^owner:\s*(.+)$/m)
+  const repoMatch = yamlText.match(/^repo:\s*(.+)$/m)
+  if (!ownerMatch || !repoMatch) return null
+
+  const owner = stripOptionalQuotes(ownerMatch[1])
+  const repo = stripOptionalQuotes(repoMatch[1])
+  if (!owner || !repo) return null
+
+  return { owner, repo }
+}
+
+export function resolveNightlyFeedUrl(appUpdateYmlContent?: string): string {
+  const parsed = appUpdateYmlContent ? parseGitHubRepoFromUpdateConfig(appUpdateYmlContent) : null
+  const owner = parsed?.owner ?? DEFAULT_GITHUB_OWNER
+  const repo = parsed?.repo ?? DEFAULT_GITHUB_REPO
+  return `https://github.com/${owner}/${repo}/releases/download/nightly`
+}
 
 function sendStatus(status: UpdateStatus): void {
   if (mainWindow && !mainWindow.isDestroyed()) {
@@ -23,13 +65,10 @@ export function registerUpdaterHandlers(): void {
     if (is.dev) {
       throw new Error('开发环境不支持自动更新')
     }
-    // 夜间版的 Release 里没有更新清单，检查只会报一个看不懂的错
-    if (app.getVersion().includes('-nightly')) {
-      throw new Error('夜间版不支持自动更新，请到 GitHub Releases 的 Nightly 页面手动下载')
-    }
     try {
       const result = await autoUpdater.checkForUpdates()
-      return result?.updateInfo
+      // 没有新版本时 updateInfo 仍是最新版（即当前版本）的信息，不能直接返回
+      return result?.isUpdateAvailable ? result.updateInfo : undefined
     } catch (error) {
       console.error('[Updater] Check failed:', error)
       throw error
@@ -63,10 +102,29 @@ export function registerUpdaterHandlers(): void {
 // 初始化 autoUpdater（仅生产环境）
 export function initUpdater(win: BrowserWindow): void {
   mainWindow = win
+  if (updaterInitialized) return
+  updaterInitialized = true
 
   // 不自动下载，让用户确认
   autoUpdater.autoDownload = false
   autoUpdater.autoInstallOnAppQuit = true
+
+  if (isNightlyVersion(app.getVersion())) {
+    let appUpdateYml: string | undefined
+    if (process.resourcesPath) {
+      try {
+        appUpdateYml = readFileSync(join(process.resourcesPath, 'app-update.yml'), 'utf-8')
+      } catch {
+        appUpdateYml = undefined
+      }
+    }
+    autoUpdater.setFeedURL({
+      provider: 'generic',
+      url: resolveNightlyFeedUrl(appUpdateYml),
+      channel: 'nightly',
+      useMultipleRangeRequest: false
+    })
+  }
 
   autoUpdater.on('checking-for-update', () => {
     sendStatus({ status: 'checking' })
