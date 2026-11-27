@@ -4,6 +4,26 @@ import { Loader2 } from 'lucide-react'
 import type { PoolStatus } from '../../../../shared/pool'
 
 const inputClass = 'h-9 rounded-lg border border-[#E5E5E7] px-3 text-sm'
+// 与 dym-pool 服务端的校验一致
+const EMAIL_RE = /^[^\s@]{1,64}@[^\s@]{1,255}\.[^\s@]{2,}$/
+const CODE_RE = /^\d{6}$/
+
+/** 已填但不对的字段给出提示；没填的字段不提示，只让按钮不可点 */
+function checkForm(
+  mode: 'login' | 'register',
+  email: string,
+  password: string,
+  code: string
+): { ok: boolean; hint: string | null } {
+  const register = mode === 'register'
+  let hint: string | null = null
+  if (email && !EMAIL_RE.test(email)) hint = '邮箱格式不对'
+  else if (register && password && (password.length < 8 || password.length > 128))
+    hint = '密码长度需要 8 到 128 位'
+  else if (register && code && !CODE_RE.test(code)) hint = '验证码是 6 位数字'
+  const filled = !!email && !!password && (!register || !!code)
+  return { ok: filled && !hint, hint }
+}
 const primaryClass =
   'h-9 px-4 rounded-lg bg-[#0A84FF] text-sm text-white font-medium hover:bg-[#0060D5] disabled:opacity-50 inline-flex items-center'
 const secondaryClass =
@@ -78,9 +98,12 @@ export function PoolSettingsCard(): React.JSX.Element {
     }
   }
 
+  const trimmedEmail = email.trim()
+  const form = checkForm(mode, trimmedEmail, password, code)
+
   const sendCode = (): Promise<void> =>
     run(async () => {
-      await window.api.pool.sendCode(email)
+      await window.api.pool.sendCode(trimmedEmail)
       setCooldown(60)
     }, '验证码已发送，请查收邮件（也看看垃圾箱）')
 
@@ -89,8 +112,8 @@ export function PoolSettingsCard(): React.JSX.Element {
       async () => {
         const next =
           mode === 'register'
-            ? await window.api.pool.register(email, password, code)
-            : await window.api.pool.login(email, password)
+            ? await window.api.pool.register(trimmedEmail, password, code)
+            : await window.api.pool.login(trimmedEmail, password)
         setPassword('')
         setCode('')
         return next
@@ -189,14 +212,16 @@ export function PoolSettingsCard(): React.JSX.Element {
             <div className="flex gap-2">
               <input
                 value={code}
-                onChange={(e) => setCode(e.target.value)}
-                placeholder="邮箱验证码"
+                onChange={(e) => setCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                placeholder="6 位邮箱验证码"
                 inputMode="numeric"
+                autoComplete="one-time-code"
+                maxLength={6}
                 className={`${inputClass} flex-1`}
               />
               <button
                 type="button"
-                disabled={busy || cooldown > 0 || !email}
+                disabled={busy || cooldown > 0 || !EMAIL_RE.test(trimmedEmail)}
                 onClick={sendCode}
                 className={secondaryClass}
               >
@@ -204,10 +229,11 @@ export function PoolSettingsCard(): React.JSX.Element {
               </button>
             </div>
           )}
-          <div className="flex justify-end pt-1">
+          <div className="flex items-center justify-end gap-3 pt-1">
+            {form.hint && <span className="text-xs text-[#FF3B30]">{form.hint}</span>}
             <button
               type="button"
-              disabled={busy || !email || !password || (mode === 'register' && !code)}
+              disabled={busy || !form.ok}
               onClick={submit}
               className={primaryClass}
             >
