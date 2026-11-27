@@ -125,7 +125,7 @@ describe('updater service', () => {
       expect(mockState.setFeedURL).toHaveBeenCalledWith({
         provider: 'generic',
         url: 'https://github.com/myorg/myrepo/releases/download/nightly',
-        channel: 'nightly',
+        channel: 'latest',
         useMultipleRangeRequest: false
       })
       expect(mockState.on).toHaveBeenCalledTimes(6)

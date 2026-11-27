@@ -273,9 +273,9 @@ jobs:
       - name: Merge mac update manifests
         run: |
           npm install --prefix .github/scripts --no-save --no-package-lock --no-audit --no-fund js-yaml@4
-          node .github/scripts/merge-latest-mac.mjs artifacts release-files nightly-mac.yml
+          node .github/scripts/merge-latest-mac.mjs artifacts release-files
 
-      # 上传 nightly*.yml 和 .blockmap：供夜间版通过 GenericProvider（releases/download/nightly）自动更新。
+      # 上传 latest*.yml 和 .blockmap：供夜间版通过 GenericProvider（releases/download/nightly）自动更新。
       # 正式版用户不受影响：GitHubProvider 只看 releases/latest，预发布不算在内
       - name: Publish nightly release
         env:

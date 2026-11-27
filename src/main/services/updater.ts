@@ -121,7 +121,8 @@ export function initUpdater(win: BrowserWindow): void {
     autoUpdater.setFeedURL({
       provider: 'generic',
       url: resolveNightlyFeedUrl(appUpdateYml),
-      channel: 'nightly',
+      // electron-builder 在 github publish 下各平台清单名固定为 latest*.yml
+      channel: 'latest',
       useMultipleRangeRequest: false
     })
   }
