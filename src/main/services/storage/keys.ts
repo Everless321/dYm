@@ -38,6 +38,38 @@ export function contentTypeFor(name: string): string {
   return 'application/octet-stream'
 }
 
+/** B 站正片：单 P 是 {bvid}.mp4，多 P 取序号最小的 {bvid}_p{n}.mp4 */
+function bilibiliVideoOf(files: readonly string[], awemeId: string): string | undefined {
+  const single = `${awemeId}.mp4`
+  if (files.includes(single)) return single
+  const prefix = `${awemeId}_p`
+  return files
+    .filter((f) => f.startsWith(prefix) && f.endsWith('.mp4'))
+    .map((f) => ({ f, n: f.slice(prefix.length, -'.mp4'.length) }))
+    .filter(({ n }) => /^\d+$/.test(n))
+    .sort((a, b) => Number(a.n) - Number(b.n))[0]?.f
+}
+
+/**
+ * 实况落位：配得上图片的跟着那张图的位置（图片序号有空缺时不错位）；
+ * 配不上的按 upload.py 落到 live/{n-1}。图片序号连续时两种算法结果相同。
+ */
+function planLives(
+  images: readonly { n: number }[],
+  lives: ReadonlyMap<number, string>
+): [string, number][] {
+  const slotOf = new Map(images.map(({ n }, i) => [n, i]))
+  const taken = new Set<number>()
+  const placed: [string, number][] = []
+  for (const [n, f] of [...lives].sort((a, b) => a[0] - b[0])) {
+    const slot = slotOf.get(n) ?? n - 1
+    if (slot < 0 || taken.has(slot)) continue
+    taken.add(slot)
+    placed.push([f, slot])
+  }
+  return placed.sort((a, b) => a[1] - b[1])
+}
+
 function indexOf(re: RegExp, name: string): number | null {
   const m = re.exec(name)
   return m ? Number(m[1]) : null
@@ -46,9 +78,12 @@ function indexOf(re: RegExp, name: string): number | null {
 /**
  * 挑出要传的文件并算出 key，顺序固定为 封面、正片、图片、实况、原声。
  *
- * 正片只认 _video.mp4：_live_N.mp4 是图集实况，拿它充当正片会让前端把整组图片藏掉。
+ * 正片认 _video.mp4：_live_N.mp4 是图集实况，拿它充当正片会让前端把整组图片藏掉。
+ * B 站的正片叫 {bvid}.mp4，多 P 叫 {bvid}_p{n}.mp4：多 P 只传序号最小的一 P，
+ * 其余分 P 不在计划内，清理本地时也不会被删。
  * 图片和实况按 _{image,live}_{n} 的序号排（字典序会把 _10 排到 _2 前面）；
  * polydl 里两者取自同一个下标，所以 _live_N 就是第 N 张图的实况。
+ * 实况按所配图片的序号找，图片序号有空缺时也不会错位。
  */
 export function planPostObjects(
   files: readonly string[],
@@ -65,27 +100,23 @@ export function planPostObjects(
   })
 
   const cover = files.find((f) => f.includes('_cover.'))
-  const video = files.find((f) => f.endsWith('_video.mp4'))
+  const video = files.find((f) => f.endsWith('_video.mp4')) ?? bilibiliVideoOf(files, awemeId)
   const music = files.find((f) => MUSIC_RE.test(f))
   const images = files
     .filter((f) => IMAGE_INDEX_RE.test(f))
     .map((f) => ({ f, n: indexOf(IMAGE_INDEX_RE, f)! }))
     .sort((a, b) => a.n - b.n)
-    .map(({ f }) => f)
   const lives = new Map<number, string>()
   for (const f of files) {
     const n = indexOf(LIVE_INDEX_RE, f)
     if (n !== null) lives.set(n, f)
   }
-  const slots = Math.max(images.length, ...lives.keys(), 0)
 
   return [
     ...(cover ? [entry(cover, 'cover.jpg', 'cover')] : []),
     ...(video ? [entry(video, 'video.mp4', 'video')] : []),
-    ...images.map((f, i) => entry(f, `images/${i}.jpg`, 'image', i)),
-    ...Array.from({ length: slots }, (_, i) => lives.get(i + 1))
-      .map((f, i) => (f ? entry(f, `live/${i}.mp4`, 'live', i) : null))
-      .filter((o): o is PlannedObject => o !== null),
+    ...images.map(({ f }, i) => entry(f, `images/${i}.jpg`, 'image', i)),
+    ...planLives(images, lives).map(([f, i]) => entry(f, `live/${i}.mp4`, 'live', i)),
     ...(music ? [entry(music, 'music.mp3', 'music')] : [])
   ]
 }

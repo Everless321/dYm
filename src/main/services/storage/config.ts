@@ -91,6 +91,12 @@ export function loadStorageConfig(): StorageConfig | null {
   return cached
 }
 
+/** 存了但解不开（openSecret 失败时返回空串） */
+function unreadable(key: string): boolean {
+  const stored = getSetting(key)
+  return Boolean(stored) && !openSecret(stored)
+}
+
 export function getStorageConfigView(): StorageConfigView {
   return {
     enabled: getSetting(K.enabled) === 'true',
@@ -102,6 +108,7 @@ export function getStorageConfigView(): StorageConfigView {
     publicBaseUrl: getSetting(K.publicBaseUrl) ?? '',
     relayUrl: getSetting(K.relayUrl) ?? '',
     hasRelayToken: Boolean(getSetting(K.relayToken)),
+    secretsUnreadable: unreadable(K.secret) || unreadable(K.relayToken),
     concurrency: clampConcurrency(getSetting(K.concurrency)),
     localPolicy: readPolicy(getSetting(K.localPolicy)),
     graceDays: clampInt(getSetting(K.graceDays), DEFAULT_GRACE_DAYS, 0, 365),
@@ -140,6 +147,9 @@ export function saveStorageConfig(input: StorageConfigInput): StorageConfigView 
   assertHttpUrl(relayUrl, '上传中转地址', false)
   if (bucket && !/^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/.test(bucket)) {
     throw new Error('Bucket 名只能包含小写字母、数字、点和连字符，长度 3–63')
+  }
+  if (relayUrl && !relayToken && !getSetting(K.relayToken)) {
+    throw new Error('填了上传中转地址，还要填中转 token；不用中转就把地址清空')
   }
   if (input.enabled) {
     if (!bucket) throw new Error('Bucket 不能为空')

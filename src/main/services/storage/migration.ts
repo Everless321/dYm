@@ -1,4 +1,9 @@
-import { getAllPostObjectSizes, listSyncedPostsOldestFirst, resetPostSync } from '../../database'
+import {
+  getAllPostObjectSizes,
+  getCloudOnlyAwemeIds,
+  listSyncedPostsOldestFirst,
+  resetPostSync
+} from '../../database'
 import type { MigrationStatus, PrunePreview } from '../../../shared/storage'
 import { listObjects } from './client'
 import { loadStorageConfig, type StorageConfig } from './config'
@@ -14,6 +19,10 @@ import { kickUploads } from './uploader'
 // 批量清理直接用核对时列出的桶清单，省掉几十万次 HEAD；清单太旧就要求重新核对
 const REMOTE_SNAPSHOT_TTL_MS = 30 * 60 * 1000
 const KEY_PREFIX = 'creators/'
+// 逐个作品同步读目录时，每处理这么多个让出一次事件循环，避免主进程卡死
+const YIELD_EVERY = 50
+
+const yieldToEventLoop = (): Promise<void> => new Promise((r) => setImmediate(r))
 
 let status: MigrationStatus = {
   task: null,
@@ -58,17 +67,26 @@ export function startVerify(): void {
       status = { ...status, phase: '比对上传记录' }
       const rows = getAllPostObjectSizes()
       const { checkedObjects, broken } = diffCloudObjects(rows, sizes)
-      if (broken.size > 0) {
-        resetPostSync([...broken.keys()])
+      for (const [id, reason] of [...broken].slice(0, 20)) {
+        console.warn(`[Storage] 核对不通过 ${id}: ${reason}`)
+      }
+      // 本地已清理的作品没法重传，清掉记录只会让它彻底放不了（换了桶时会一次清空全部），记录保留
+      const cloudOnly = getCloudOnlyAwemeIds()
+      const requeue = [...broken.keys()].filter((id) => !cloudOnly.has(id))
+      const kept = broken.size - requeue.length
+      if (requeue.length > 0) {
+        resetPostSync(requeue)
         kickUploads()
-        for (const [id, reason] of [...broken].slice(0, 20)) {
-          console.warn(`[Storage] 核对不通过 ${id}: ${reason}`)
-        }
+      }
+      const parts = [`核对完成：${checkedObjects} 个对象中 ${broken.size} 个作品对不上`]
+      if (requeue.length > 0) parts.push(`${requeue.length} 个已重新排队上传`)
+      if (kept > 0) {
+        parts.push(`${kept} 个本地已清理、无法重传，记录已保留（是否换了 Endpoint 或 Bucket？）`)
       }
       finish(
         broken.size === 0
           ? `核对通过：${checkedObjects} 个对象全部在桶里且大小一致`
-          : `核对完成：${checkedObjects} 个对象中 ${broken.size} 个作品对不上，已重新排队上传`,
+          : parts.join('；'),
         null
       )
     } catch (error) {
@@ -98,7 +116,8 @@ export async function previewPrune(fraction: number): Promise<PrunePreview> {
   let eligible = 0
   let bytes = 0
   let blocked = 0
-  for (const post of posts) {
+  for (const [i, post] of posts.entries()) {
+    if (i % YIELD_EVERY === 0) await yieldToEventLoop()
     const outcome = await prunePost(config, post, remote, true)
     if (outcome.ok) {
       eligible++
@@ -123,7 +142,8 @@ export function startPrune(fraction: number): void {
     let freed = 0
     let blocked = 0
     try {
-      for (const post of posts) {
+      for (const [i, post] of posts.entries()) {
+        if (i % YIELD_EVERY === 0) await yieldToEventLoop()
         try {
           const outcome = await prunePost(config, post, remote)
           if (outcome.ok) freed += outcome.bytes

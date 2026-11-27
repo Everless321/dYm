@@ -1,4 +1,4 @@
-import { readdirSync, statSync } from 'fs'
+import { existsSync, readdirSync, statSync } from 'fs'
 import { unlink } from 'fs/promises'
 import { join } from 'path'
 import {
@@ -7,7 +7,7 @@ import {
   markPostCloudOnly,
   type StoredPost
 } from '../../database'
-import { resolvePostFolder } from '../media'
+import { getDownloadPath, resolvePostFolder } from '../media'
 import { headObject } from './client'
 import { loadStorageConfig, type StorageConfig } from './config'
 import { planPostObjects } from './keys'
@@ -46,6 +46,8 @@ export async function prunePost(
 ): Promise<PruneOutcome> {
   const folder = resolvePostFolder(post.sec_uid, post.folder_name || post.aweme_id)
   if (!folder) {
+    // 下载目录整个不在（外接盘没挂载）时找不到目录不代表作品已清理，不能标成只剩云端
+    if (!existsSync(getDownloadPath())) return { ok: false, reason: '下载目录不可用' }
     if (!dryRun) markPostCloudOnly(post.aweme_id)
     return { ok: true, bytes: 0 }
   }

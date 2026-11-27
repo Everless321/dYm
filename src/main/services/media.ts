@@ -67,13 +67,13 @@ export function findMediaFiles(
 ): MediaFiles | null {
   const targetFolder = resolvePostFolder(secUid, folderName)
   // 本地没有（已迁到对象存储并清理）就用云端地址
-  if (!targetFolder) return findCloudMediaFiles(folderName, awemeType)
+  if (!targetFolder) return findCloudMediaFiles(secUid, folderName, awemeType)
 
   const local = readLocalMediaFiles(targetFolder, awemeType)
   const lacksMedia = local && (local.type === 'images' ? !local.images?.length : !local.video)
   if (lacksMedia) {
     // 本地清理到只剩封面：媒体用云端地址，封面仍用本地的（列表秒开）
-    const cloud = findCloudMediaFiles(folderName, awemeType)
+    const cloud = findCloudMediaFiles(secUid, folderName, awemeType)
     if (cloud) return { ...cloud, cover: local.cover ?? cloud.cover }
   }
   return local
@@ -158,7 +158,7 @@ function folderSize(targetFolder: string): number | undefined {
 
 export function findCoverFile(secUid: string, folderName: string): string | null {
   const basePath = join(getDownloadPath(), secUid)
-  if (!existsSync(basePath)) return findCloudCover(folderName)
+  if (!existsSync(basePath)) return findCloudCover(secUid, folderName)
 
   const exactPath = join(basePath, folderName)
   if (existsSync(exactPath)) {
@@ -188,5 +188,5 @@ export function findCoverFile(secUid: string, folderName: string): string | null
     return null
   }
 
-  return findCloudCover(folderName)
+  return findCloudCover(secUid, folderName)
 }

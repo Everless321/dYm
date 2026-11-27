@@ -70,6 +70,20 @@ export function getPostObjects(awemeId: string): PostObjectRow[] {
     .all(awemeId) as PostObjectRow[]
 }
 
+/**
+ * 按作者目录 + 作品目录名找对象。读取路径只拿得到目录名，快手（aweme_id = ks_{目录名}）
+ * 和 B 站（BV 号）没法从目录名反推出 aweme_id，只能查库。
+ */
+export function getPostObjectsByFolder(secUid: string, folderName: string): PostObjectRow[] {
+  return getDatabase()
+    .prepare(
+      `SELECT o.key, o.aweme_id, o.kind, o.idx, o.size, o.content_type FROM post_objects o
+       JOIN posts p ON p.aweme_id = o.aweme_id
+       WHERE p.sec_uid = ? AND p.folder_name = ? ORDER BY o.kind, o.idx`
+    )
+    .all(secUid, folderName) as PostObjectRow[]
+}
+
 /** 一条作品的对象整体替换，并把作品标成已上云，在同一个事务里完成 */
 export function recordPostSynced(
   awemeId: string,
@@ -133,6 +147,16 @@ export function retryFailedUploads(): number {
        WHERE status = 'failed'`
     )
     .run().changes
+}
+
+/** 定时自动重试：失败且领取次数没到上限的回到队列（不清零次数，反复失败的最终会停下） */
+export function requeueFailedForRetry(maxAttempts: number): number {
+  return getDatabase()
+    .prepare(
+      `UPDATE storage_queue SET status = 'queued', updated_at = strftime('%s','now')
+       WHERE status = 'failed' AND attempts < ?`
+    )
+    .run(maxAttempts).changes
 }
 
 /** 上次退出时正在传的，重启后回到队列 */
@@ -236,10 +260,19 @@ export function resetPostSync(awemeIds: readonly string[]): void {
     }
   })()
   enqueuePosts(awemeIds)
+  // 正在传的不动：改回 queued 会让另一个并发槽把同一作品再领一次
   db.prepare(
     `UPDATE storage_queue SET status = 'queued', attempts = 0, error = NULL
-     WHERE aweme_id IN (SELECT value FROM json_each(?))`
+     WHERE aweme_id IN (SELECT value FROM json_each(?)) AND status != 'running'`
   ).run(JSON.stringify(awemeIds))
+}
+
+/** 本地已清理、只剩云端的作品 id */
+export function getCloudOnlyAwemeIds(): Set<string> {
+  const rows = getDatabase()
+    .prepare(`SELECT aweme_id FROM posts WHERE storage_state = 'cloud_only'`)
+    .all() as { aweme_id: string }[]
+  return new Set(rows.map((r) => r.aweme_id))
 }
 
 /** 作品要被删除 / 重下：取出它的对象 key 并清掉记录与队列 */

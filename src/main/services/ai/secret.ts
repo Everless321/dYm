@@ -30,7 +30,7 @@ export function openSecret(stored: string | null | undefined): string {
       return safeStorage.decryptString(Buffer.from(stored.slice(ENC_PREFIX.length), 'base64'))
     } catch (error) {
       console.error(
-        '[AI] 凭据解密失败（系统钥匙串变更？），需要重新填写:',
+        '[Secret] 凭据解密失败（系统钥匙串变更？），需要重新填写:',
         (error as Error).message
       )
       return ''

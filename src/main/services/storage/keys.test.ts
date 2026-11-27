@@ -78,6 +78,38 @@ describe('planPostObjects', () => {
     expect(keysOf(files)).toContain(`${base}/live/3.mp4`)
   })
 
+  it('图片序号有空缺时，实况跟着所配的图片落位', () => {
+    const files = [`${ID}_image_1.jpg`, `${ID}_image_3.jpg`, `${ID}_live_1.mp4`, `${ID}_live_3.mp4`]
+    const plan = planPostObjects(files, SEC, ID)
+    expect(plan.map((o) => [o.file, o.key])).toEqual([
+      [`${ID}_image_1.jpg`, `${base}/images/0.jpg`],
+      [`${ID}_image_3.jpg`, `${base}/images/1.jpg`],
+      [`${ID}_live_1.mp4`, `${base}/live/0.mp4`],
+      [`${ID}_live_3.mp4`, `${base}/live/1.mp4`]
+    ])
+  })
+
+  it('B 站单 P：{bvid}.mp4 是正片', () => {
+    const bv = 'BV1GJ411x7h7'
+    const plan = planPostObjects(
+      [`${bv}.mp4`, `${bv}_cover.jpg`, `${bv}_danmaku.xml`],
+      'bili_1',
+      bv
+    )
+    expect(plan.map((o) => [o.file, o.kind])).toEqual([
+      [`${bv}_cover.jpg`, 'cover'],
+      [`${bv}.mp4`, 'video']
+    ])
+  })
+
+  it('B 站多 P：只传序号最小的一 P，其余分 P 不在计划内', () => {
+    const bv = 'BV1GJ411x7h7'
+    const files = [`${bv}_p10.mp4`, `${bv}_p2.mp4`, `${bv}_cover.jpg`]
+    const plan = planPostObjects(files, 'bili_1', bv)
+    expect(plan.filter((o) => o.kind === 'video').map((o) => o.file)).toEqual([`${bv}_p2.mp4`])
+    expect(plan).toHaveLength(2)
+  })
+
   it('实况 mp4 不会被当成正片', () => {
     expect(keysOf([`${ID}_image_1.jpg`, `${ID}_live_1.mp4`])).not.toContain(`${base}/video.mp4`)
   })

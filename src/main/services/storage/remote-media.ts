@@ -1,23 +1,32 @@
-import { getPostObjects, type PostObjectRow } from '../../database'
+import { getPostObjects, getPostObjectsByFolder, type PostObjectRow } from '../../database'
 import type { MediaFiles } from '../media'
 import { loadStorageConfig } from './config'
 import { remoteObjectUrl } from './client'
 
-/** 旧命名的目录是 {date}_{nick}_{awemeId}，新命名就是 awemeId */
-function awemeIdOf(folderName: string): string | null {
+/** 旧命名的抖音目录是 {date}_{nick}_{awemeId}，库里的 folder_name 可能对不上，按后缀取 id 兜底 */
+function legacyAwemeIdOf(folderName: string): string | null {
   return /(\d{8,})$/.exec(folderName)?.[1] ?? null
 }
 
-function cloudObjects(folderName: string): {
+function findRows(secUid: string, folderName: string): PostObjectRow[] {
+  const rows = getPostObjectsByFolder(secUid, folderName)
+  if (rows.length > 0) return rows
+  const legacyId = legacyAwemeIdOf(folderName)
+  return legacyId ? getPostObjects(legacyId) : []
+}
+
+function cloudObjects(
+  secUid: string,
+  folderName: string
+): {
   rows: PostObjectRow[]
   url: (key: string) => string
 } | null {
   const config = loadStorageConfig()
-  const awemeId = awemeIdOf(folderName)
-  if (!config || !awemeId) return null
+  if (!config) return null
   let rows: PostObjectRow[]
   try {
-    rows = getPostObjects(awemeId)
+    rows = findRows(secUid, folderName)
   } catch (error) {
     console.warn('[Storage] 读取 post_objects 失败:', (error as Error).message)
     return null
@@ -30,8 +39,12 @@ function cloudObjects(folderName: string): {
  * 本地目录不在时，按 post_objects 拼出与 findMediaFiles 同形状的结果，只是路径换成 https 地址。
  * 渲染层用 toMediaSrc 区分：https 直接用，本地路径才加 local://file 前缀。
  */
-export function findCloudMediaFiles(folderName: string, awemeType: number): MediaFiles | null {
-  const found = cloudObjects(folderName)
+export function findCloudMediaFiles(
+  secUid: string,
+  folderName: string,
+  awemeType: number
+): MediaFiles | null {
+  const found = cloudObjects(secUid, folderName)
   if (!found) return null
   const { rows, url } = found
   const one = (kind: PostObjectRow['kind']): string | undefined => {
@@ -57,8 +70,8 @@ export function findCloudMediaFiles(folderName: string, awemeType: number): Medi
   return { type: 'video', video: one('video'), cover }
 }
 
-export function findCloudCover(folderName: string): string | null {
-  const found = cloudObjects(folderName)
+export function findCloudCover(secUid: string, folderName: string): string | null {
+  const found = cloudObjects(secUid, folderName)
   const row = found?.rows.find((r) => r.kind === 'cover')
   return found && row ? found.url(row.key) : null
 }

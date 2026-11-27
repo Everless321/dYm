@@ -95,6 +95,8 @@ export function StorageSettingsCard(): React.JSX.Element {
 
   const update = <K extends keyof StorageConfigInput>(key: K, value: StorageConfigInput[K]): void =>
     setForm({ ...form, [key]: value })
+  // 测试连接用的是已保存的配置，有未保存的改动时测出来的不是表单里的值
+  const dirty = JSON.stringify(form) !== JSON.stringify(toInput(view))
 
   const run = async (
     kind: NonNullable<typeof busy>,
@@ -115,6 +117,18 @@ export function StorageSettingsCard(): React.JSX.Element {
 
   const save = (): Promise<void> =>
     run('save', async () => {
+      const targetChanged =
+        form.endpoint.trim().replace(/\/+$/, '') !== view.endpoint ||
+        form.bucket.trim() !== view.bucket
+      const cloudOnly = stats?.cloudOnlyPosts ?? 0
+      if (targetChanged && cloudOnly > 0) {
+        const ok = window.confirm(
+          `有 ${cloudOnly} 个作品本地已清理，只存在当前的桶里。\n` +
+            '改了 Endpoint 或 Bucket 后，这些作品会因为新桶里没有文件而无法播放，直到改回原来的桶。\n\n' +
+            '确定要保存吗？'
+        )
+        if (!ok) return
+      }
       const next = await window.api.storage.saveConfig(form)
       setView(next)
       setForm(toInput(next))
@@ -165,6 +179,13 @@ export function StorageSettingsCard(): React.JSX.Element {
           />
         </button>
       </div>
+
+      {view.secretsUnreadable && (
+        <p className="mb-2 rounded-lg bg-[#FFF1F0] px-3 py-2 text-xs text-[#FF3B30]">
+          已保存的密钥无法解密（系统钥匙串变了）。上传已停止，已清理本地的作品也无法播放。请重新填写
+          Secret Access Key（用了中转的话还有中转 token）后保存。
+        </p>
+      )}
 
       <div className="divide-y divide-[#E5E5E7]">
         <Field label="Endpoint" hint="例如 https://<账号ID>.r2.cloudflarestorage.com，不带 bucket">
@@ -291,8 +312,9 @@ export function StorageSettingsCard(): React.JSX.Element {
         <button
           type="button"
           onClick={test}
-          disabled={busy !== null || !view.hasSecretAccessKey}
+          disabled={busy !== null || !view.hasSecretAccessKey || dirty}
           className={secondaryButton}
+          title={dirty ? '有未保存的改动，先保存再测试' : undefined}
         >
           {busy === 'test' ? (
             <Loader2 className="h-4 w-4 animate-spin" />

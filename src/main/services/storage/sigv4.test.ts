@@ -104,9 +104,9 @@ describe('alignedSigningWindow', () => {
     )
   })
 
-  it('有效期至少还剩 1 小时', () => {
+  it('有效期至少还剩 11 小时', () => {
     const now = new Date('2026-09-29T07:59:59Z')
     const { date: start, expiresIn } = alignedSigningWindow(now)
-    expect(start.getTime() + expiresIn * 1000 - now.getTime()).toBeGreaterThanOrEqual(3600_000)
+    expect(start.getTime() + expiresIn * 1000 - now.getTime()).toBeGreaterThanOrEqual(11 * 3600_000)
   })
 })

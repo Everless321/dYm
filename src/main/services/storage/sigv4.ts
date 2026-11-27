@@ -27,6 +27,9 @@ export interface PresignOptions {
 }
 
 const WINDOW_SECONDS = 3600
+// 读取地址的有效期：签名时间对齐到整点，再给 12 小时，拿到手的地址至少还能用 11 小时
+// （页面开着、视频暂停很久后再拖进度条也不会 403）
+const READ_EXPIRES_SECONDS = 12 * 3600
 
 /** RFC 3986：encodeURIComponent 之外还要转义 !'()* */
 function uriEncode(value: string): string {
@@ -101,10 +104,10 @@ export function presignUrl(target: S3Target, opts: PresignOptions): string {
 }
 
 /**
- * 读取用的签名时间对齐到整点、有效期两个窗口：同一小时内同一对象的 URL 逐字符相同，
- * 浏览器缓存才能命中（每次都签新 URL 等于每次都重下封面）；剩余有效期始终 ≥ 1 小时。
+ * 读取用的签名时间对齐到整点：同一小时内同一对象的 URL 逐字符相同，
+ * 浏览器缓存才能命中（每次都签新 URL 等于每次都重下封面）；剩余有效期始终 ≥ 11 小时。
  */
 export function alignedSigningWindow(now: Date = new Date()): { date: Date; expiresIn: number } {
   const start = Math.floor(now.getTime() / (WINDOW_SECONDS * 1000)) * WINDOW_SECONDS * 1000
-  return { date: new Date(start), expiresIn: WINDOW_SECONDS * 2 }
+  return { date: new Date(start), expiresIn: READ_EXPIRES_SECONDS }
 }

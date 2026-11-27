@@ -4,10 +4,14 @@ import { tmpdir } from 'os'
 import { join } from 'path'
 
 let folder: string | null
+let downloadRoot = tmpdir()
 const recorded = new Map<string, number>()
 const markCloudOnly = vi.fn()
 
-vi.mock('../media', () => ({ resolvePostFolder: () => folder }))
+vi.mock('../media', () => ({
+  resolvePostFolder: () => folder,
+  getDownloadPath: () => downloadRoot
+}))
 vi.mock('../../database', () => ({
   getPostObjects: () => [...recorded].map(([key, size]) => ({ key, size })),
   markPostCloudOnly: (id: string) => markCloudOnly(id),
@@ -75,7 +79,15 @@ describe('prunePost', () => {
 
   it('本地目录不在：直接标记 cloud_only', async () => {
     folder = null
+    downloadRoot = tmpdir()
     expect(await prunePost(config, post, all)).toEqual({ ok: true, bytes: 0 })
     expect(markCloudOnly).toHaveBeenCalledWith(ID)
+  })
+
+  it('下载目录整个不在（外接盘没挂载）：不标记 cloud_only', async () => {
+    folder = null
+    downloadRoot = join(tmpdir(), 'dym-missing-volume-does-not-exist')
+    expect(await prunePost(config, post, all)).toMatchObject({ ok: false })
+    expect(markCloudOnly).not.toHaveBeenCalled()
   })
 })

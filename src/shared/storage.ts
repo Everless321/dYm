@@ -16,6 +16,8 @@ export interface StorageConfigView {
   /** 可选：上传中转，契约 PUT <relayUrl>/r2?url=<预签名地址> */
   relayUrl: string
   hasRelayToken: boolean
+  /** 已保存的密钥或中转 token 解密失败（系统钥匙串变了），需要重新填写 */
+  secretsUnreadable: boolean
   concurrency: number
   localPolicy: LocalPolicy
   /** 上云后多少天再清理本地 */

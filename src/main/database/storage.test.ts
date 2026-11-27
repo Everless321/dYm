@@ -173,6 +173,51 @@ describe('上云记录', () => {
     expect(queueStatus('a')).toBe('queued')
   })
 
+  it('核对重排不会把正在传的改回 queued（否则会被另一个并发槽重复领取）', () => {
+    addPost('a')
+    storage.enqueuePosts(['a'])
+    storage.claimNextUpload()
+    storage.resetPostSync(['a'])
+    expect(queueStatus('a')).toBe('running')
+  })
+
+  it('按目录名找对象：快手 ks_ 前缀和 B 站 BV 号都能找到', () => {
+    raw
+      .prepare(`INSERT INTO posts (aweme_id, sec_uid, folder_name) VALUES (?, ?, ?)`)
+      .run('ks_3xabc', 'ks_u1', '3xabc')
+    raw
+      .prepare(`INSERT INTO posts (aweme_id, sec_uid, folder_name) VALUES (?, ?, ?)`)
+      .run('BV1GJ411x7h7', 'bili_1', 'BV1GJ411x7h7')
+    storage.recordPostSynced('ks_3xabc', [obj('k-ks')])
+    storage.recordPostSynced('BV1GJ411x7h7', [obj('k-bv')])
+    expect(storage.getPostObjectsByFolder('ks_u1', '3xabc').map((r) => r.key)).toEqual(['k-ks'])
+    expect(storage.getPostObjectsByFolder('bili_1', 'BV1GJ411x7h7').map((r) => r.key)).toEqual([
+      'k-bv'
+    ])
+    expect(storage.getPostObjectsByFolder('other', '3xabc')).toEqual([])
+  })
+
+  it('自动重试只重排领取次数没到上限的失败作品，且不清零次数', () => {
+    addPost('a')
+    addPost('b')
+    storage.enqueuePosts(['a', 'b'])
+    storage.claimNextUpload()
+    storage.claimNextUpload()
+    storage.markUploadFailed('a', 'x')
+    storage.markUploadFailed('b', 'x')
+    raw.exec(`UPDATE storage_queue SET attempts = 5 WHERE aweme_id = 'b'`)
+    expect(storage.requeueFailedForRetry(5)).toBe(1)
+    expect(queueStatus('a')).toBe('queued')
+    expect(queueStatus('b')).toBe('failed')
+    storage.claimNextUpload()
+    const attempts = (
+      raw.prepare(`SELECT attempts FROM storage_queue WHERE aweme_id = 'a'`).get() as {
+        attempts: number
+      }
+    ).attempts
+    expect(attempts).toBe(2)
+  })
+
   it('删除作品时取出 key 并清掉记录与队列', () => {
     addPost('a')
     storage.enqueuePosts(['a'])

@@ -26,6 +26,9 @@ export function registerStorageIpc(): void {
 
   ipcMain.handle('storage:test', async (): Promise<StorageTestResult> => {
     const config = loadStorageConfig()
+    if (getStorageConfigView().secretsUnreadable) {
+      return { ok: false, message: '已保存的密钥无法解密（系统钥匙串变了），请重新填写后保存' }
+    }
     if (!config) return { ok: false, message: '请先填完 Endpoint、Bucket 和密钥并保存' }
     return testStorageConnection(config)
   })

@@ -54,8 +54,11 @@ export async function headObject(config: StorageConfig, key: string): Promise<nu
   })
   if (res.status === 404) return null
   if (!res.ok) throw new Error(`HEAD ${key} 失败：HTTP ${res.status}`)
-  const size = Number(res.headers.get('content-length'))
-  return Number.isFinite(size) ? size : null
+  // 没有这个头时 Number(null) 是 0，会被当成「远端 0 字节」，上传后核对永远不过
+  const header = res.headers.get('content-length')
+  const size = header === null ? NaN : Number(header)
+  if (!Number.isFinite(size)) throw new Error(`HEAD ${key} 的响应没有有效的 Content-Length`)
+  return size
 }
 
 function xmlText(value: string): string {
