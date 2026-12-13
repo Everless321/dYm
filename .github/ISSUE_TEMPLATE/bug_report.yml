@@ -1,0 +1,66 @@
+name: Bug Report / 问题反馈
+description: Report a reproducible bug in dYm desktop, AI analysis, S3 sync, or Web/Panel
+title: '[Bug]: '
+labels: ['bug']
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue! Feel free to write in **English** or **Simplified Chinese (简体中文)**.
+        > **Security Note**: Never paste raw cookies, API keys, or S3 secrets into public issues. Redact sensitive tokens from logs before posting.
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Component / 模块
+      options:
+        - Douyin Download / Live / Favorites (抖音下载 / 直播 / 收藏)
+        - Bilibili / Kuaishou Download (B 站 / 快手下载)
+        - Multimodal AI Vision / ASR Analysis (AI 视觉分析 / 语音转写)
+        - S3 Object Storage Sync & Local Cache (对象存储同步与本地缓存)
+        - Built-in LAN Web Player / Remote Admin Panel (局域网网页端 / 远程管理面板)
+        - Custom JavaScript Scripts & Hooks (自定义脚本与事件钩子)
+        - Desktop UI / Installer / Auto-Update (桌面界面 / 安装包 / 自动更新)
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: dYm Version / 应用版本
+      description: Stable tag (e.g. v3.4.0), Nightly build version, or git commit SHA
+      placeholder: 'v3.4.0'
+    validations:
+      required: true
+
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating System / 操作系统
+      options:
+        - macOS (Apple Silicon / arm64)
+        - macOS (Intel / x64)
+        - Windows 10 / 11 (x64)
+        - Linux (AppImage / deb)
+        - Docker (Standalone Panel)
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to Reproduce / 复现步骤
+      description: Clear steps to trigger the issue, along with expected vs. actual behavior
+      placeholder: |
+        1. Go to '...'
+        2. Configure / click '...'
+        3. Observe error '...'
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant Logs / 相关日志 (main.log)
+      description: Paste relevant error lines from `<userData>/logs/main.log` (ensure cookies & keys are redacted!)
+      render: text

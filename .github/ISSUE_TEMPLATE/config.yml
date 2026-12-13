@@ -1,0 +1,11 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Scripting & Usage Documentation (dym.everless.app)
+    url: https://dym.everless.app
+    about: Official documentation for custom JavaScript scripts, lifecycle hooks, and risk-control troubleshooting
+  - name: Security Vulnerability Report
+    url: https://github.com/Everless321/dYm/security/advisories/new
+    about: Privately report security vulnerabilities per SECURITY.md
+  - name: Telegram Community
+    url: https://t.me/+a02Yk5OY4gk1N2I1
+    about: Join the community chat for quick questions and release updates

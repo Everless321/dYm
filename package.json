@@ -1,11 +1,18 @@
 {
   "name": "dym",
   "version": "3.4.0",
-  "description": "An Electron application with React and TypeScript",
+  "description": "Cross-platform desktop media manager & multimodal AI video analysis workbench for Douyin, Bilibili, and Kuaishou",
   "license": "GPL-3.0",
   "main": "./out/main/index.js",
-  "author": "example.com",
-  "homepage": "https://electron-vite.org",
+  "author": "Everless <32999518+Everless321@users.noreply.github.com>",
+  "homepage": "https://dym.everless.app",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Everless321/dYm.git"
+  },
+  "bugs": {
+    "url": "https://github.com/Everless321/dYm/issues"
+  },
   "scripts": {
     "format": "prettier --write .",
     "lint": "eslint --cache .",

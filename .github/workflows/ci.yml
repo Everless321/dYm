@@ -1,0 +1,53 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Typecheck, Build, Test & Docs
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: 'npm'
+          cache-dependency-path: |
+            package-lock.json
+            panel/package-lock.json
+
+      # Skip postinstall (Electron binary download & native C++ rebuild);
+      # Vitest uses Node 24's built-in node:sqlite adapter and mocked Electron APIs
+      - name: Install dependencies
+        run: npm ci --ignore-scripts
+        timeout-minutes: 10
+
+      - name: Typecheck & Build Desktop Bundles (Main, Preload, Renderer)
+        run: npm run build
+
+      - name: Unit & Integration Tests (Vitest)
+        run: npm test
+
+      - name: Build VitePress Documentation
+        run: npm run docs:build
+
+      - name: Build Standalone Web Admin Panel (Next.js)
+        run: |
+          npm ci --prefix panel
+          npm run panel:build
