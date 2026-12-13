@@ -7,6 +7,19 @@ export interface CollectItem {
   ts?: number
 }
 
+export interface CollectAckFailedItem {
+  aweme_id: string
+  error: string
+}
+
+export interface CollectAckResult {
+  acked: number
+  failed_recorded: number
+  dead_lettered: number
+  /** 旧版服务端无 /ack 接口（404）时为 true，调用方据此降级不报错 */
+  unsupported?: boolean
+}
+
 export const DEFAULT_COLLECT_BASE_URL = 'https://dymserver.everless.app'
 export const DEFAULT_COLLECT_CRON = '*/30 * * * *'
 
@@ -18,12 +31,7 @@ export function getCollectCron(): string {
   return getSetting('collect_sync_cron') || DEFAULT_COLLECT_CRON
 }
 
-/**
- * 拉取并清空收藏暂存服务的队列。
- * 调用 `GET {base}/pull?token=xxx`，返回去重后的 aweme_id 记录列表。
- * 配置缺失或请求失败会抛出错误，交由调用方记录日志。
- */
-export async function pullCollectedItems(): Promise<CollectItem[]> {
+function getCollectConfig(): { baseUrl: string; token: string } {
   const baseUrl = (getSetting('collect_sync_base_url') || DEFAULT_COLLECT_BASE_URL).trim()
   const token = (getSetting('collect_sync_token') || '').trim()
 
@@ -33,8 +41,12 @@ export async function pullCollectedItems(): Promise<CollectItem[]> {
   if (!token) {
     throw new Error('未配置收藏服务 token')
   }
+  return { baseUrl: baseUrl.replace(/\/+$/, ''), token }
+}
 
-  const url = `${baseUrl.replace(/\/+$/, '')}/pull?token=${encodeURIComponent(token)}`
+async function fetchCollectList(endpoint: '/list' | '/pull'): Promise<CollectItem[]> {
+  const { baseUrl, token } = getCollectConfig()
+  const url = `${baseUrl}${endpoint}?token=${encodeURIComponent(token)}`
 
   let res: Response
   try {
@@ -62,4 +74,85 @@ export async function pullCollectedItems(): Promise<CollectItem[]> {
   }
 
   return Array.isArray(data.items) ? data.items : []
+}
+
+/**
+ * 只读拉取待处理的收藏队列（`GET {base}/list?token=xxx`），不改变服务端状态。
+ * 配合 `ackCollectedItems()` 在每条处理完成后确认，避免中途失败或崩溃导致丢数据。
+ */
+export async function listCollectedItems(): Promise<CollectItem[]> {
+  return fetchCollectList('/list')
+}
+
+/**
+ * 兼容旧版：拉取并直接标为已拉取（`GET {base}/pull?token=xxx`）。
+ */
+export async function pullCollectedItems(): Promise<CollectItem[]> {
+  return fetchCollectList('/pull')
+}
+
+/**
+ * 向服务端汇报单条或批量处理结果（`POST {base}/ack`）：
+ * - `awemeIds`：处理成功，标为 `pulled`
+ * - `failed`：处理失败，累计失败次数，满 `maxAttempts`（默认 3）自动标为 `failed` 停重试
+ */
+export async function ackCollectedItems(params: {
+  awemeIds?: string[]
+  failed?: CollectAckFailedItem[]
+  maxAttempts?: number
+}): Promise<CollectAckResult> {
+  const awemeIds = (params.awemeIds || []).map((s) => s.trim()).filter(Boolean)
+  const failed = (params.failed || []).filter((f) => f.aweme_id.trim().length > 0)
+  if (awemeIds.length === 0 && failed.length === 0) {
+    return { acked: 0, failed_recorded: 0, dead_lettered: 0 }
+  }
+
+  const { baseUrl, token } = getCollectConfig()
+  const url = `${baseUrl}/ack`
+
+  let res: Response
+  try {
+    res = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Collect-Token': token
+      },
+      body: JSON.stringify({
+        aweme_ids: awemeIds,
+        failed,
+        max_attempts: params.maxAttempts ?? 3
+      }),
+      signal: AbortSignal.timeout(15_000)
+    })
+  } catch (error) {
+    throw new Error(`确认收藏状态失败: ${(error as Error).message}`)
+  }
+
+  if (res.status === 404) {
+    return { acked: 0, failed_recorded: 0, dead_lettered: 0, unsupported: true }
+  }
+  if (res.status === 401) {
+    throw new Error('token 无效（401）')
+  }
+  if (!res.ok) {
+    throw new Error(`确认收藏状态返回 ${res.status}`)
+  }
+
+  const data = (await res.json()) as {
+    ok?: boolean
+    acked?: number
+    failed_recorded?: number
+    dead_lettered?: number
+    error?: string
+  }
+  if (!data.ok) {
+    throw new Error(data.error || '确认收藏状态失败')
+  }
+
+  return {
+    acked: data.acked ?? 0,
+    failed_recorded: data.failed_recorded ?? 0,
+    dead_lettered: data.dead_lettered ?? 0
+  }
 }

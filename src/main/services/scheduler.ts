@@ -18,7 +18,12 @@ import { appEvents } from './app-events'
 import { startUserSync, isUserSyncing, stopUserSync } from './download/syncer'
 import { startDownloadTask, isTaskRunning, stopDownloadTask } from './download/downloader'
 import { addUserByUrl } from './users/add'
-import { isCollectSyncEnabled, getCollectCron, pullCollectedItems } from './download/collect-sync'
+import {
+  isCollectSyncEnabled,
+  getCollectCron,
+  listCollectedItems,
+  ackCollectedItems
+} from './download/collect-sync'
 import { checkAndRecordUser, isRecordingLive, stopLiveRecording } from './live/recorder'
 import { runScript, isScriptRunning } from './scripts/runner'
 import { getScriptName } from './scripts/loader'
@@ -443,15 +448,15 @@ export async function executeCollectSync(): Promise<void> {
   }
   collectSyncRunning = true
   try {
-    sendSchedulerLog({ level: 'info', message: '开始收藏同步，拉取暂存列表', type: 'system' })
-    const items = await pullCollectedItems()
+    sendSchedulerLog({ level: 'info', message: '开始收藏同步，拉取待处理列表', type: 'system' })
+    const items = await listCollectedItems()
     if (items.length === 0) {
-      sendSchedulerLog({ level: 'info', message: '收藏同步：暂存列表为空', type: 'system' })
+      sendSchedulerLog({ level: 'info', message: '收藏同步：待处理列表为空', type: 'system' })
       return
     }
     sendSchedulerLog({
       level: 'info',
-      message: `收藏同步：拉取到 ${items.length} 条，开始添加`,
+      message: `收藏同步：获取到 ${items.length} 条待处理，开始添加`,
       type: 'system'
     })
 
@@ -464,6 +469,22 @@ export async function executeCollectSync(): Promise<void> {
       try {
         const result = await addUserByUrl(url)
         processed++
+        try {
+          const ackRes = await ackCollectedItems({ awemeIds: [awemeId] })
+          if (ackRes.unsupported) {
+            sendSchedulerLog({
+              level: 'warn',
+              message: '收藏服务端不支持 /ack，请升级 collect-worker',
+              type: 'system'
+            })
+          }
+        } catch (ackErr) {
+          sendSchedulerLog({
+            level: 'warn',
+            message: `确认已处理失败 (aweme ${awemeId}): ${(ackErr as Error).message}`,
+            type: 'system'
+          })
+        }
         sendSchedulerLog({
           level: 'info',
           message: result.isNewUser ? '新增作者' : '作者已存在',
@@ -472,9 +493,25 @@ export async function executeCollectSync(): Promise<void> {
         })
       } catch (error) {
         failed++
+        const errMsg = (error as Error).message || String(error)
+        let deadLetterNote = ''
+        try {
+          const ackRes = await ackCollectedItems({
+            failed: [{ aweme_id: awemeId, error: errMsg }]
+          })
+          if (ackRes.dead_lettered > 0) {
+            deadLetterNote = '（已连续失败 3 次，停止自动重试，可在 /history 查看）'
+          }
+        } catch (ackErr) {
+          sendSchedulerLog({
+            level: 'warn',
+            message: `上报失败状态异常 (aweme ${awemeId}): ${(ackErr as Error).message}`,
+            type: 'system'
+          })
+        }
         sendSchedulerLog({
           level: 'error',
-          message: `添加失败 (aweme ${awemeId}): ${(error as Error).message}`,
+          message: `添加失败 (aweme ${awemeId}): ${errMsg}${deadLetterNote}`,
           type: 'system'
         })
       }
