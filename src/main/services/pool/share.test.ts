@@ -139,6 +139,7 @@ describe('sharePostList', () => {
 })
 
 describe('失败重试', () => {
+  const realSetTimeout = globalThis.setTimeout
   beforeAll(() => initPoolShare())
   beforeEach(() => {
     vi.useFakeTimers({ toFake: ['setTimeout'] })
@@ -150,9 +151,10 @@ describe('失败重试', () => {
   /** 推进假时钟并让真实文件 IO 跑完，直到 check 成立 */
   async function until(check: () => boolean): Promise<void> {
     for (let i = 0; i < 300 && !check(); i++) {
-      await new Promise((r) => setImmediate(r))
+      await new Promise((r) => realSetTimeout(r, 2))
       await vi.advanceTimersByTimeAsync(1_000)
     }
+    await new Promise((r) => setImmediate(r))
     expect(check()).toBe(true)
   }
   const calls = (part: string): number =>
