@@ -1,0 +1,32 @@
+name: Feature Request / 功能建议
+description: Propose a new capability, platform adapter, AI provider, or scripting API
+title: '[Feat]: '
+labels: ['enhancement']
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Have an idea for **dYm**? Feel free to write in **English** or **Simplified Chinese (简体中文)**.
+        > Tip: Many custom batch workflows can already be automated with dYm's JavaScript scripting & lifecycle hooks engine — see [https://dym.everless.app](https://dym.everless.app).
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Motivation & Use Case / 需求背景与场景
+      description: What workflow or problem are you trying to solve?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution / 期望方案
+      description: How would you like this feature or API to work?
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives Considered / 替代方案
+      description: Any workarounds (e.g. custom script hooks, external tools) you've considered?

@@ -8,6 +8,7 @@ let downloadRoot = tmpdir()
 const recorded = new Map<string, number>()
 const markCloudOnly = vi.fn()
 
+vi.mock('electron', () => ({}))
 vi.mock('../media', () => ({
   resolvePostFolder: () => folder,
   getDownloadPath: () => downloadRoot
