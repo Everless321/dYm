@@ -1,6 +1,6 @@
 {
   "name": "dym",
-  "version": "3.4.0",
+  "version": "3.5.0",
   "description": "Cross-platform desktop media manager & multimodal AI video analysis workbench for Douyin, Bilibili, and Kuaishou",
   "license": "GPL-3.0",
   "main": "./out/main/index.js",
