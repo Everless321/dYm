@@ -93,6 +93,7 @@ export async function fetchDouyinCookie(): Promise<string> {
         // 先换指纹再换 Cookie：refreshDouyinHandler 会把新 device 灌给 polydl
         if (candidate) commitDeviceProfile(candidate)
         setSetting('douyin_cookie', cookieString)
+        closePage()
         refreshDouyinHandler()
         clearDouyinRisk()
         lastRefreshTime = Date.now()

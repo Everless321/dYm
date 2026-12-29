@@ -3,7 +3,8 @@ import { getSetting } from '../../database'
 import { fetchGuarded } from './page'
 
 /**
- * 收藏、收藏夹、取消收藏这几个接口：直连优先，不行再退回页面。
+ * 只读收藏、收藏夹接口：直连优先，不行再退回页面。
+ * （写操作如取消收藏直接走 page.ts 的 fetchGuarded，不经这里——Ticket Guard 会对未签名的直连写请求直接作废会话。）
  *
  * 这些接口原先必须在真实页面里请求，靠页面补 x-secsdk-web-signature。2026-10 实测
  * 直连不带这个签名也能通（polydl 已补 x-tt-argus / uifid），而页面一旦被抖音转到验证码页

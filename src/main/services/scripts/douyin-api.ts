@@ -6,6 +6,7 @@ import {
   getDouyinHandler,
   parseDouyinUrl
 } from '../douyin/client'
+import { fetchGuarded } from '../douyin/page'
 import { fetchProtected } from '../douyin/protected-api'
 import type {
   CollectedAweme,
@@ -29,11 +30,11 @@ import type {
 /** 翻页之间的默认间隔，连续请求容易触发风控；脚本可按接口用 options.intervalMs 覆盖 */
 const DEFAULT_PAGE_INTERVAL_MS = 1500
 
-/** 收藏类接口：直连优先，被拦时退回页面上下文（见 ../douyin/protected-api.ts） */
+/** 只读收藏类接口：直连优先，被拦时退回页面上下文（见 ../douyin/protected-api.ts） */
 const COLLECTS_PATH = '/aweme/v1/web/collects/list/'
 const COLLECTS_VIDEO_PATH = '/aweme/v1/web/collects/video/list/'
 const COLLECTION_PATH = '/aweme/v1/web/aweme/listcollection/'
-/** 收藏 / 取消收藏，参数走表单 body：action=1 收藏，action=0 取消 */
+/** 收藏 / 取消收藏（写操作）：直连缺 bd-ticket-guard 签名会直接废掉会话，必须走页面上下文 */
 const COLLECT_PATH = '/aweme/v1/web/aweme/collect/'
 
 /** 每页条数。抖音对这几个接口的上限就是 20，填 50 会直接返回 status_code=5 */
@@ -279,7 +280,7 @@ export function createDouyinApi(
       return { type, id }
     },
 
-    // 下面几个是收藏类接口，直连优先，被拦时退回页面上下文
+    // 下面几个只读收藏接口直连优先，被拦时退回页面上下文；uncollect 写操作直接走页面上下文
     collects: async (options?: PagingOptions): Promise<DouyinCollect[]> =>
       drainPage(
         COLLECTS_PATH,
@@ -321,7 +322,7 @@ export function createDouyinApi(
 
     uncollect: async (awemeId: string): Promise<void> => {
       throwIfCancelled()
-      await fetchProtected(COLLECT_PATH, {}, 'POST', {
+      await fetchGuarded(COLLECT_PATH, {}, 'POST', {
         action: 0,
         aweme_id: awemeId.trim(),
         aweme_type: 0

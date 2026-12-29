@@ -26,6 +26,8 @@ const HOME_URL = 'https://www.douyin.com/user/self?showTab=favorite_collection'
 /** 等页面发出可取样请求的上限 */
 const SAMPLE_TIMEOUT_MS = 40_000
 const SAMPLE_POLL_MS = 1500
+/** 页面内单次接口请求的超时上限（触发隐藏验证码时 fetch 可能永不返回） */
+const REQUEST_TIMEOUT_MS = 25_000
 
 /** 空闲这么久就把窗口关掉，别一直占着内存 */
 const IDLE_CLOSE_MS = 5 * 60_000
@@ -66,6 +68,8 @@ let bizParams: string | null = null
 let pageUifid: string | null = null
 /** 串行化，避免并发 executeJavaScript 互相干扰 */
 let queue: Promise<unknown> = Promise.resolve()
+/** 窗口被销毁时立即拒绝卡在 executeJavaScript 里的请求，防止队列永久死锁 */
+let rejectInFlight: ((error: Error) => void) | null = null
 let idleTimer: NodeJS.Timeout | null = null
 
 function scheduleIdleClose(): void {
@@ -82,6 +86,45 @@ export function closePage(): void {
   if (win && !win.isDestroyed()) win.destroy()
   win = null
   bizParams = null
+  const pending = rejectInFlight
+  rejectInFlight = null
+  pending?.(new Error('抖音页面窗口已关闭'))
+}
+
+/** 绑定浏览器本地密钥的 Ticket Guard Cookie，不能跨容器从文本重新注入 */
+const PAGE_BOUND_COOKIE_RE = /^(?:bd_ticket_guard_|_bd_ticket_|__security_mc_|bdtg_|bd-web-sign-)/
+
+/**
+ * 选出需要注入分区的 Cookie。
+ * 分区里已有同一 sessionid 时跳过整次注入，避免覆写原生 httpOnly / sameSite 等属性。
+ */
+export function selectCookiesToInject(
+  raw: string,
+  existing: ReadonlyArray<{ name: string; value: string; hostOnly?: boolean }>
+): Array<{ name: string; value: string }> {
+  const targetSession = raw.match(/(?:^|;\s*)sessionid=([^;]+)/)?.[1]?.trim() ?? ''
+  if (
+    targetSession &&
+    existing.some((cookie) => cookie.name === 'sessionid' && cookie.value === targetSession)
+  ) {
+    return []
+  }
+
+  // 分区里已有同名 host-only Cookie（页面 JS 维护的 s_v_web_id、web_sign_token 等）时不再注入：
+  // 注入到 .douyin.com 会和它并存成两份，浏览器两份都发，值还可能不一致
+  const hostOnly = new Set(
+    existing.filter((cookie) => cookie.hostOnly).map((cookie) => cookie.name)
+  )
+
+  const result: Array<{ name: string; value: string }> = []
+  for (const part of raw.split(';')) {
+    const eq = part.indexOf('=')
+    if (eq < 0) continue
+    const name = part.slice(0, eq).trim()
+    if (!name || hostOnly.has(name) || PAGE_BOUND_COOKIE_RE.test(name)) continue
+    result.push({ name, value: part.slice(eq + 1).trim() })
+  }
+  return result
 }
 
 /**
@@ -92,25 +135,17 @@ async function injectCookies(ses: Session): Promise<number> {
   const raw = getSetting('douyin_cookie')
   if (!raw) throw new Error('未配置抖音 Cookie，请先在「设置 - 账号」里登录')
 
-  // 分区里已有同名 host-only Cookie（页面 JS 维护的 s_v_web_id、web_sign_token 等）时不再注入：
-  // 注入到 .douyin.com 会和它并存成两份，浏览器两份都发，值还可能不一致
-  const hostOnly = new Set(
-    (await ses.cookies.get({ url: 'https://www.douyin.com' }))
-      .filter((cookie) => cookie.hostOnly)
-      .map((cookie) => cookie.name)
-  )
+  const existing = await ses.cookies.get({ url: 'https://www.douyin.com' })
+  const toInject = selectCookiesToInject(raw, existing)
+  if (toInject.length === 0) return 0
 
   let count = 0
-  for (const part of raw.split(';')) {
-    const eq = part.indexOf('=')
-    if (eq < 0) continue
-    const name = part.slice(0, eq).trim()
-    if (!name || hostOnly.has(name)) continue
+  for (const { name, value } of toInject) {
     try {
       await ses.cookies.set({
         url: 'https://www.douyin.com',
         name,
-        value: part.slice(eq + 1).trim(),
+        value,
         domain: '.douyin.com',
         path: '/',
         secure: true
@@ -137,6 +172,8 @@ async function readBizParams(
         .map((entry) => entry.name)
         .find((name) => /\\/aweme\\/v1\\/web\\/.*(a_bogus|msToken)/.test(name))
       if (!url) return null
+      // 等 uc_secure_sdk 接管 fetch（未接管前请求不会自动带 bd-ticket-guard-* 签名头）
+      if (/\\[native code\\]/.test(Function.prototype.toString.call(window.fetch))) return null
       const skip = ${JSON.stringify([...PAGE_OWNED_PARAMS])}
       const query = new URLSearchParams(url.split('?')[1] || '')
       const kept = []
@@ -253,7 +290,33 @@ async function requestInPage(
       return { ok: response.ok, status: response.status, data, text: data ? null : text.slice(0, 200), headers }
     })()
   `
-  return (await target.webContents.executeJavaScript(script)) as PageResponse
+  const execPromise = target.webContents.executeJavaScript(script) as Promise<PageResponse>
+  // 防止窗口销毁或超时后未决的 executeJavaScript 触发 unhandledRejection
+  execPromise.catch(() => {})
+
+  return await new Promise<PageResponse>((resolve, reject) => {
+    let settled = false
+    const finish = (fn: () => void): void => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      if (rejectInFlight === abort) rejectInFlight = null
+      fn()
+    }
+    const abort = (error: Error): void => finish(() => reject(error))
+    rejectInFlight = abort
+
+    const timer = setTimeout(() => {
+      recordDouyinRisk('抖音页面请求超时（可能触发验证码）')
+      finish(() => reject(new Error('抖音页面请求超时（可能触发了验证码），请重试或重新登录')))
+      closePage()
+    }, REQUEST_TIMEOUT_MS)
+
+    execPromise.then(
+      (result) => finish(() => resolve(result)),
+      (error) => finish(() => reject(error))
+    )
+  })
 }
 
 /** 串行执行，页面一次只处理一个请求 */
