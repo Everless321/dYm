@@ -433,7 +433,7 @@ export async function startUserSync(
     })
   } finally {
     runningSyncs.delete(userId)
-    // 与下载任务共用事件，便于 Aptabase 对 videos 求和得到「总下载量」
+    // 与下载任务共用事件，便于统计看板对 videos 求和得到「总下载量」
     track('download_finished', {
       kind: 'sync',
       source,

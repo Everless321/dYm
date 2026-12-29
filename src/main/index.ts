@@ -1,5 +1,8 @@
 // 必须是第一个 import：之后所有模块的 console 输出都会同时写进 <userData>/logs/main.log
 import './utils/main-log'
+import { installProcessErrorGuards } from './utils/process-error-guard'
+
+installProcessErrorGuards()
 import {
   app,
   shell,
@@ -272,10 +275,6 @@ function createWindow(): BrowserWindow {
 // 若 -12909 再次出现，正确做法是对出问题的文件用内置 ffmpeg 转码成 H.264，
 // 而不是用进程级开关关掉整个硬解路径。
 
-// 遥测必须在 app ready 之前初始化（SDK 内部会调用 registerSchemesAsPrivileged 注册
-// aptabase-ipc）。必须在下面我们自己的 registerSchemesAsPrivileged 之前调用：该 API 多次
-// 调用会互相覆盖（仅最后一次生效），所以让 SDK 先注册、我们最后注册一个包含全部协议的完整
-// 列表，避免 local 协议的 bypassCSP 被 SDK 覆盖导致 local:// 图片/视频被 CSP 拦截。
 initTelemetry()
 
 protocol.registerSchemesAsPrivileged([
@@ -288,12 +287,7 @@ protocol.registerSchemesAsPrivileged([
   },
   { scheme: 'bytedance', privileges: {} },
   { scheme: 'snssdk', privileges: {} },
-  { scheme: 'aweme', privileges: {} },
-  // 与 Aptabase SDK 内部注册保持一致，确保覆盖后 aptabase-ipc 仍具备所需特权
-  {
-    scheme: 'aptabase-ipc',
-    privileges: { bypassCSP: true, corsEnabled: true, supportFetchAPI: true, secure: true }
-  }
+  { scheme: 'aweme', privileges: {} }
 ])
 
 // This method will be called when Electron has finished
