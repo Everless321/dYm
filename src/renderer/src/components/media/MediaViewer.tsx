@@ -27,6 +27,14 @@ import {
 import { getAvatarUrl, getMergedTags, toMediaSrc } from '@/lib/utils'
 import { formatBytes, formatCompactNumber, formatMillisTime, formatPostDate } from '@/lib/format'
 import { createPlayerChromeController, type PlayerChromeController } from './player-chrome'
+import {
+  clampPlayerVolume,
+  createMediaPreferenceTracker,
+  loadPlayerVolumePreference,
+  savePlayerVolumePreference,
+  type MediaPreferenceTracker,
+  type PlayerVolumePreference
+} from './player-volume'
 
 interface MediaViewerProps {
   post: DbPost | null
@@ -70,7 +78,10 @@ export function MediaViewer({
   const [media, setMedia] = useState<MediaFiles | null>(null)
   const [loading, setLoading] = useState(false)
   const [currentIndex, setCurrentIndex] = useState(0)
-  const [isMuted, setIsMuted] = useState(false)
+  const [initialVolumePreference] = useState<PlayerVolumePreference>(() =>
+    loadPlayerVolumePreference()
+  )
+  const [isMuted, setIsMuted] = useState(initialVolumePreference.muted)
   const [recommendCovers, setRecommendCovers] = useState<Map<number, string>>(new Map())
   const [manualOverride, setManualOverride] = useState(false)
   const [creator, setCreator] = useState<DbUser | null>(null)
@@ -79,7 +90,7 @@ export function MediaViewer({
   const [currentTime, setCurrentTime] = useState(0)
   const [duration, setDuration] = useState(0)
   const [buffered, setBuffered] = useState(0)
-  const [volume, setVolume] = useState(1)
+  const [volume, setVolume] = useState(initialVolumePreference.volume)
   const [rate, setRate] = useState(1)
   const [rateMenuOpen, setRateMenuOpen] = useState(false)
   const [loop, setLoop] = useState(false)
@@ -105,6 +116,29 @@ export function MediaViewer({
       onShow: () => setChromeHidden(false)
     })
   }
+
+  const volumePrefRef = useRef<PlayerVolumePreference>({ ...initialVolumePreference })
+  const volumeTrackerRef = useRef<MediaPreferenceTracker | null>(null)
+  if (!volumeTrackerRef.current) volumeTrackerRef.current = createMediaPreferenceTracker()
+
+  const commitAudioPreference = useCallback((next: PlayerVolumePreference): void => {
+    const normalized = { volume: clampPlayerVolume(next.volume), muted: next.muted === true }
+    volumePrefRef.current = normalized
+    savePlayerVolumePreference(normalized)
+    setVolume(normalized.volume)
+    setIsMuted(normalized.muted)
+  }, [])
+
+  // 新元素在挂载时同步应用已保存音量/静音，早于 autoplay 与播放 effect，避免瞬间爆音
+  const attachVideoRef = useCallback((el: HTMLVideoElement | null): void => {
+    videoRef.current = el
+    if (el) volumeTrackerRef.current?.apply(el, volumePrefRef.current)
+  }, [])
+
+  const attachAudioRef = useCallback((el: HTMLAudioElement | null): void => {
+    audioRef.current = el
+    if (el) volumeTrackerRef.current?.apply(el, volumePrefRef.current)
+  }, [])
 
   const loadMedia = useCallback(async (): Promise<void> => {
     if (!post) return
@@ -419,8 +453,9 @@ export function MediaViewer({
     if (!v) return
     const rect = el.getBoundingClientRect()
     const ratio = Math.min(1, Math.max(0, (clientX - rect.left) / rect.width))
-    v.volume = ratio
-    v.muted = false
+    const next = { volume: ratio, muted: false }
+    volumeTrackerRef.current?.apply(v, next)
+    commitAudioPreference(next)
   }
 
   const toggleFullscreen = (): void => {
@@ -437,8 +472,11 @@ export function MediaViewer({
 
   useEffect(() => {
     setTitleExpanded(false)
+  }, [open, title])
+
+  useEffect(() => {
     const el = titleRef.current
-    if (!open || !el) return
+    if (!open || isFullscreen || !el) return
     const measure = (): void => setTitleClamped(el.scrollHeight > el.clientHeight + 1)
     const frame = requestAnimationFrame(measure)
     const observer = new ResizeObserver(measure)
@@ -447,7 +485,7 @@ export function MediaViewer({
       cancelAnimationFrame(frame)
       observer.disconnect()
     }
-  }, [open, title])
+  }, [open, title, isFullscreen])
 
   const tags = post ? getMergedTags(post) : []
   const typeLabel = post?.aweme_type === 68 ? '图集' : '视频'
@@ -624,13 +662,26 @@ export function MediaViewer({
                   )}
                   {media.music && (
                     <>
-                      <audio ref={audioRef} src={toMediaSrc(media.music)} loop muted={isMuted} />
+                      <audio
+                        ref={attachAudioRef}
+                        src={toMediaSrc(media.music)}
+                        loop
+                        muted={isMuted}
+                      />
                       <button
                         data-player-chrome="images"
+                        data-player-audio="gallery-mute"
+                        title={isMuted ? '取消静音' : '静音'}
                         className={`absolute bottom-4 right-4 flex h-8 w-8 items-center justify-center rounded-full bg-black/50 text-white transition-[color,background-color,opacity] hover:bg-black/70 ${chromeFade}`}
                         onClick={() => {
-                          setIsMuted(!isMuted)
-                          if (audioRef.current) audioRef.current.muted = !isMuted
+                          const next = {
+                            volume: volumePrefRef.current.volume,
+                            muted: !volumePrefRef.current.muted
+                          }
+                          if (audioRef.current) {
+                            volumeTrackerRef.current?.apply(audioRef.current, next)
+                          }
+                          commitAudioPreference(next)
                         }}
                       >
                         {isMuted ? (
@@ -644,13 +695,14 @@ export function MediaViewer({
                 </>
               ) : media.video ? (
                 <video
-                  ref={videoRef}
+                  ref={attachVideoRef}
                   key={media.video}
                   src={toMediaSrc(media.video)}
                   poster={media.cover ? toMediaSrc(media.cover) : undefined}
                   className="relative h-full max-w-full object-contain"
                   autoPlay
                   loop={loop}
+                  muted={isMuted}
                   playsInline
                   onPlay={() => setPlaying(true)}
                   onPause={() => setPlaying(false)}
@@ -662,8 +714,8 @@ export function MediaViewer({
                     if (v.buffered.length > 0) setBuffered(v.buffered.end(v.buffered.length - 1))
                   }}
                   onVolumeChange={(e) => {
-                    setVolume(e.currentTarget.volume)
-                    setIsMuted(e.currentTarget.muted)
+                    const changed = volumeTrackerRef.current?.readChange(e.currentTarget)
+                    if (changed) commitAudioPreference(changed)
                   }}
                   onClick={togglePlay}
                 />
@@ -780,14 +832,21 @@ export function MediaViewer({
                 </span>
                 <span className="flex items-center gap-2">
                   <button
+                    data-player-audio="mute"
+                    title={isMuted ? '取消静音' : '静音'}
                     onClick={() => {
-                      if (videoRef.current) videoRef.current.muted = !videoRef.current.muted
+                      const v = videoRef.current
+                      if (!v) return
+                      const next = { volume: v.volume, muted: !v.muted }
+                      volumeTrackerRef.current?.apply(v, next)
+                      commitAudioPreference(next)
                     }}
                     className="text-white/80 transition-colors hover:text-white"
                   >
                     {isMuted || volume === 0 ? <VolumeX size={16} /> : <Volume2 size={16} />}
                   </button>
                   <div
+                    data-player-audio="volume"
                     className="relative hidden h-3 w-[72px] cursor-pointer items-center @min-[520px]:flex"
                     onPointerDown={(e) => {
                       volumeDragRef.current = true
@@ -882,12 +941,11 @@ export function MediaViewer({
           )}
         </div>
 
-        {/* 右侧信息面板 */}
+        {/* 右侧信息面板：全屏时彻底移除，不保留占位，退出全屏后恢复 */}
+        {!isFullscreen && (
         <div
           data-player-chrome="panel"
-          className={`flex w-[320px] shrink-0 flex-col bg-white transition-opacity duration-200 xl:w-[380px] ${
-            chromeOverlay ? 'hidden' : ''
-          }`}
+          className="flex w-[320px] shrink-0 flex-col bg-white transition-opacity duration-200 xl:w-[380px]"
         >
           <div className="flex shrink-0 items-center gap-1.5 whitespace-nowrap border-b border-[var(--border)] py-3 pl-[18px] pr-3">
             <span className="text-[13px] font-semibold text-[var(--text-primary)]">播放详情</span>
@@ -1178,6 +1236,7 @@ export function MediaViewer({
             </div>
           </div>
         </div>
+        )}
       </div>
     </div>,
     overlayRoot ?? document.body

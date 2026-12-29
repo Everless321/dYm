@@ -240,8 +240,12 @@ declare global {
     downloadedPosts: number
   }
 
+  interface FullSyncOptions {
+    fullSync?: boolean
+  }
+
   interface DownloadAPI {
-    start: (taskId: number) => Promise<void>
+    start: (taskId: number, options?: FullSyncOptions) => Promise<void>
     stop: (taskId: number) => Promise<void>
     isRunning: (taskId: number) => Promise<boolean>
     onProgress: (callback: (progress: DownloadProgress) => void) => () => void
@@ -318,8 +322,11 @@ declare global {
   }
 
   interface SyncAPI {
-    start: (userId: number) => Promise<void>
-    startBatch: (userIds: number[]) => Promise<BatchSyncStartResult>
+    start: (userId: number, options?: FullSyncOptions) => Promise<void>
+    startBatch: (
+      userIds: number[],
+      options?: FullSyncOptions
+    ) => Promise<BatchSyncStartResult>
     getBatchState: () => Promise<BatchSyncProgress | null>
     onBatchProgress: (callback: (progress: BatchSyncProgress) => void) => () => void
     stop: (userId: number) => Promise<void>

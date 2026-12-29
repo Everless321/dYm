@@ -19,7 +19,8 @@ import {
   X,
   Play,
   Copy,
-  Eraser
+  Eraser,
+  RotateCcw
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -229,12 +230,12 @@ export default function DownloadPage() {
     if (el) el.scrollTop = el.scrollHeight
   }, [visibleLogs])
 
-  const handleRunNow = (task: DbTaskWithUsers): void => {
+  const handleRunNow = (task: DbTaskWithUsers, fullSync = false): void => {
     if (task.status === 'running' || startingIds.includes(task.id)) return
     setStartingIds((prev) => [...prev, task.id])
     // 只执行一次，沿用任务当前的范围与配置，不修改 auto_sync / sync_cron
     void window.api.download
-      .start(task.id)
+      .start(task.id, { fullSync })
       .catch((error) => {
         const message = (error as Error).message || '启动失败'
         if (message.includes('正在执行中')) {
@@ -430,7 +431,7 @@ export default function DownloadPage() {
             <div className="w-24 text-center">状态</div>
             <div className="w-32 text-center">定时同步</div>
             <div className="w-32 text-center">创建时间</div>
-            <div className="w-32 text-right">操作</div>
+            <div className="w-44 text-right">操作</div>
           </div>
 
           {/* Table Body */}
@@ -498,7 +499,7 @@ export default function DownloadPage() {
                   <div className="w-32 text-center text-sm text-[#6E6E73]">
                     {formatUnixTime(task.created_at)}
                   </div>
-                  <div className="w-32 flex justify-end gap-1 opacity-60 group-hover:opacity-100 transition-opacity">
+                  <div className="w-44 flex justify-end gap-1 opacity-60 group-hover:opacity-100 transition-opacity">
                     <Button
                       variant="ghost"
                       size="icon"
@@ -512,6 +513,21 @@ export default function DownloadPage() {
                         <Loader2 className="h-4 w-4 animate-spin" />
                       ) : (
                         <Play className="h-4 w-4" />
+                      )}
+                    </Button>
+                    <Button
+                      variant="ghost"
+                      size="icon"
+                      className="h-8 w-8 text-[#6E6E73] hover:text-[#0A84FF]"
+                      onClick={() => handleRunNow(task, true)}
+                      disabled={task.status === 'running' || startingIds.includes(task.id)}
+                      title="全量执行一次（忽略增量边界，沿用当前范围与配置，不改变定时与启用状态）"
+                      aria-label={`全量执行一次：${task.name}`}
+                    >
+                      {task.status === 'running' || startingIds.includes(task.id) ? (
+                        <Loader2 className="h-4 w-4 animate-spin" />
+                      ) : (
+                        <RotateCcw className="h-4 w-4" />
                       )}
                     </Button>
                     <Button

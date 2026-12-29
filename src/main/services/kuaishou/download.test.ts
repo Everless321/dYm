@@ -7,11 +7,41 @@ const ROOT = join(tmpdir(), 'dym-kuaishou-download-test')
 const settings: Record<string, string> = {}
 const existing = new Set<string>()
 const createPost = vi.fn()
+// 增量锚点表用内存假库接管，隔离真实数据库（按 incremental.ts 实际 SQL 形状返回）
+const syncState = new Map<string, { anchors: string; revision: number }>()
+const fakeDatabase = {
+  exec: () => {},
+  prepare: (sql: string) => ({
+    all: () => (sql.includes('PRAGMA table_info') ? [{ name: 'revision' }] : []),
+    get: (...args: unknown[]) => {
+      if (!sql.includes('SELECT')) return undefined
+      return syncState.get(args.slice(0, 3).join('|'))
+    },
+    run: (...args: unknown[]) => {
+      if (sql.includes('INSERT OR IGNORE')) {
+        const key = args.slice(0, 3).join('|')
+        if (syncState.has(key)) return { changes: 0 }
+        syncState.set(key, { anchors: String(args[3]), revision: 0 })
+        return { changes: 1 }
+      }
+      if (sql.includes('UPDATE')) {
+        const [anchors, revision,, platform, secUid, scope, expected] = args
+        const key = [platform, secUid, scope].join('|')
+        const row = syncState.get(key)
+        if (!row || row.revision !== expected) return { changes: 0 }
+        syncState.set(key, { anchors: String(anchors), revision: Number(revision) })
+        return { changes: 1 }
+      }
+      return { changes: 0 }
+    }
+  })
+}
 
 vi.mock('../../database', () => ({
   getSetting: (key: string) => settings[key] ?? '',
   getPostByAwemeId: (id: string) => (existing.has(id) ? { aweme_id: id } : undefined),
-  createPost: (...args: unknown[]) => createPost(...args)
+  createPost: (...args: unknown[]) => createPost(...args),
+  getDatabase: () => fakeDatabase
 }))
 vi.mock('../media', () => ({ getDownloadPath: () => ROOT }))
 vi.mock('../scripts/emit', () => ({ emitPostDownloaded: vi.fn() }))
@@ -40,6 +70,7 @@ vi.mock('polydl', () => ({
 const { KuaishouCooldownError, markKuaishouQuota, resetKuaishouGuardForTests } =
   await import('./guard')
 const { downloadKuaishouCreator, downloadKuaishouWork } = await import('./download')
+const { isKuaishouPinnedWork } = await import('./pin')
 
 const work = (index: number, overrides: object = {}): Record<string, unknown> => ({
   workId: `w${index}`,
@@ -59,6 +90,14 @@ const page = (cursor: string): unknown => {
   return { works, pcursor: next, finished: next === 'no_more' }
 }
 const creator = { id: 1, uid: 'u1', nickname: 'up', sec_uid: 'ks_u1' } as never
+const anchorKey = (scope = 'default'): string => `kuaishou|ks_u1|${scope}`
+const seedAnchors = (ids: string[], scope = 'default'): void => {
+  syncState.set(anchorKey(scope), { anchors: JSON.stringify(ids), revision: 0 })
+}
+const storedAnchors = (scope = 'default'): string[] => {
+  const row = syncState.get(anchorKey(scope))
+  return row ? (JSON.parse(row.anchors) as string[]) : []
+}
 
 function fakeDownload(item: { workId: string; workType: string }, dir: string): unknown[] {
   const folder = join(dir, item.workId)
@@ -98,6 +137,7 @@ describe('downloadKuaishouCreator', () => {
     for (const key of Object.keys(settings)) delete settings[key]
     resetKuaishouGuardForTests()
     existing.clear()
+    syncState.clear()
     createPost.mockClear()
     fetchKuaishouFeedPage.mockReset().mockImplementation(async (_uid, cursor) => page(cursor))
     downloadWork.mockReset().mockImplementation(async (item, dir) => fakeDownload(item, dir))
@@ -174,6 +214,8 @@ describe('downloadKuaishouCreator', () => {
       isAborted: () => false
     })
     expect(result).toMatchObject({ downloaded: 12, notice: '快手要求滑块验证' })
+    // 风控中断不能写入锚点
+    expect(storedAnchors()).toEqual([])
   })
 
   it('第一页就失败（未登录）：直接抛错', async () => {
@@ -181,6 +223,168 @@ describe('downloadKuaishouCreator', () => {
     await expect(
       downloadKuaishouCreator(creator, { limit: 0, concurrency: 1, isAborted: () => false })
     ).rejects.toThrow('快手未登录')
+  })
+
+  it('置顶的旧作品不参与边界判定：不会被当作历史边界提前停止', async () => {
+    for (let i = 0; i < TOTAL; i++) existing.add(`ks_w${i}`)
+    existing.add('ks_w99')
+    // 上一轮锚点里混入置顶作品：若置顶没被标记，会在第一页命中两个锚点提前停
+    seedAnchors(['w99', 'w3'], 'sync')
+    fetchKuaishouFeedPage.mockReset().mockImplementation(async (_uid, cursor) => {
+      if (cursor) return page(cursor)
+      return {
+        works: [
+          work(99, { raw: { photo: { profileUserTopPhoto: true } } }),
+          ...Array.from({ length: 12 }, (_, i) => work(i))
+        ],
+        pcursor: '12',
+        finished: false
+      }
+    })
+    const result = await downloadKuaishouCreator(creator, {
+      limit: 0,
+      concurrency: 1,
+      isAborted: () => false,
+      scope: 'sync'
+    })
+    expect(result).toMatchObject({ downloaded: 0, skipped: TOTAL + 1, aborted: false })
+    expect(fetchKuaishouFeedPage.mock.calls.length).toBe(3)
+  })
+
+  it('已有两枚锚点按顺序命中后，整页处理完即在请求下一页前停止并提交', async () => {
+    for (let i = 0; i < TOTAL; i++) existing.add(`ks_w${i}`)
+    seedAnchors(['w3', 'w4'], 'sync')
+    const result = await downloadKuaishouCreator(creator, {
+      limit: 0,
+      concurrency: 1,
+      isAborted: () => false,
+      scope: 'sync'
+    })
+    expect(result).toMatchObject({ downloaded: 0, skipped: 12, aborted: false })
+    expect(fetchKuaishouFeedPage.mock.calls.length).toBe(1)
+    expect(fetchKuaishouFeedPage.mock.calls[0][1]).toBe('')
+    expect(storedAnchors('sync')).toEqual(Array.from({ length: 10 }, (_, i) => `w${i}`))
+  })
+
+  it('命中边界仍处理完整页（下载页内新作品）再停止，成功后提交锚点', async () => {
+    for (let i = 3; i < TOTAL; i++) existing.add(`ks_w${i}`)
+    seedAnchors(['w3', 'w4'], 'sync')
+    const result = await downloadKuaishouCreator(creator, {
+      limit: 0,
+      concurrency: 1,
+      isAborted: () => false,
+      scope: 'sync'
+    })
+    expect(result).toMatchObject({ downloaded: 3, skipped: 9, aborted: false })
+    expect(fetchKuaishouFeedPage.mock.calls.length).toBe(1)
+    expect(storedAnchors('sync')).toEqual(Array.from({ length: 10 }, (_, i) => `w${i}`))
+  })
+
+  it('单条旧锚点不足以提前停止（不能只以一条已下载作品停止）', async () => {
+    for (let i = 0; i < TOTAL; i++) existing.add(`ks_w${i}`)
+    seedAnchors(['w3'], 'sync')
+    const result = await downloadKuaishouCreator(creator, {
+      limit: 0,
+      concurrency: 1,
+      isAborted: () => false,
+      scope: 'sync'
+    })
+    expect(result).toMatchObject({ downloaded: 0, skipped: TOTAL, aborted: false })
+    expect(fetchKuaishouFeedPage.mock.calls.length).toBe(3)
+  })
+
+  it('fullSync=true 绕过提前结束，翻到自然末尾才提交', async () => {
+    seedAnchors(['w3', 'w4'], 'sync')
+    const result = await downloadKuaishouCreator(creator, {
+      limit: 0,
+      concurrency: 1,
+      isAborted: () => false,
+      fullSync: true,
+      scope: 'sync'
+    })
+    expect(result).toMatchObject({ downloaded: TOTAL, aborted: false })
+    expect(fetchKuaishouFeedPage.mock.calls.length).toBe(3)
+    expect(storedAnchors('sync')).toEqual(Array.from({ length: 10 }, (_, i) => `w${i}`))
+  })
+
+  it('限额停在页中：不提交锚点，保留原有限额行为', async () => {
+    const result = await downloadKuaishouCreator(creator, {
+      limit: 5,
+      concurrency: 1,
+      isAborted: () => false,
+      scope: 'sync'
+    })
+    expect(result).toMatchObject({ downloaded: 5, aborted: false })
+    expect(fetchKuaishouFeedPage.mock.calls.length).toBe(1)
+    expect(storedAnchors('sync')).toEqual([])
+  })
+
+  it('限额恰好停在页边界：整页已处理但未到边界/末尾时不提交', async () => {
+    const result = await downloadKuaishouCreator(creator, {
+      limit: 12,
+      concurrency: 1,
+      isAborted: () => false,
+      scope: 'sync'
+    })
+    expect(result).toMatchObject({ downloaded: 12, aborted: false })
+    expect(fetchKuaishouFeedPage.mock.calls.length).toBe(1)
+    expect(storedAnchors('sync')).toEqual([])
+  })
+
+  it('首次无锚点：完整翻到自然末尾才建立锚点', async () => {
+    const result = await downloadKuaishouCreator(creator, {
+      limit: 0,
+      concurrency: 1,
+      isAborted: () => false,
+      scope: 'sync'
+    })
+    expect(result).toMatchObject({ downloaded: TOTAL, aborted: false })
+    expect(fetchKuaishouFeedPage.mock.calls.length).toBe(3)
+    expect(storedAnchors('sync')).toEqual(Array.from({ length: 10 }, (_, i) => `w${i}`))
+  })
+
+  it('下载失败：即使命中边界也不提交锚点', async () => {
+    for (let i = 1; i < TOTAL; i++) existing.add(`ks_w${i}`)
+    seedAnchors(['w3', 'w4'], 'sync')
+    downloadWork
+      .mockReset()
+      .mockResolvedValue([{ kind: 'video', success: false, error: 'HTTP 403' }])
+    const result = await downloadKuaishouCreator(creator, {
+      limit: 0,
+      concurrency: 1,
+      isAborted: () => false,
+      scope: 'sync'
+    })
+    expect(result).toMatchObject({ downloaded: 0, skipped: 11, aborted: false })
+    expect(storedAnchors('sync')).toEqual(['w3', 'w4'])
+  })
+
+  it('不同 scope 的增量锚点互不覆盖', async () => {
+    for (let i = 0; i < TOTAL; i++) existing.add(`ks_w${i}`)
+    seedAnchors(['w3', 'w4'], 'sync')
+    const result = await downloadKuaishouCreator(creator, {
+      limit: 0,
+      concurrency: 1,
+      isAborted: () => false,
+      scope: 'task:9'
+    })
+    expect(result).toMatchObject({ downloaded: 0, skipped: TOTAL, aborted: false })
+    expect(fetchKuaishouFeedPage.mock.calls.length).toBe(3)
+    expect(storedAnchors('task:9')).toEqual(Array.from({ length: 10 }, (_, i) => `w${i}`))
+    expect(storedAnchors('sync')).toEqual(['w3', 'w4'])
+  })
+})
+
+describe('isKuaishouPinnedWork', () => {
+  it('从 raw.photo.profileUserTopPhoto 读取置顶标记', () => {
+    const w = (raw: unknown): never => ({ raw }) as never
+    expect(isKuaishouPinnedWork(w({ photo: { profileUserTopPhoto: true } }))).toBe(true)
+    expect(isKuaishouPinnedWork(w({ photo: { profileUserTopPhoto: 1 } }))).toBe(true)
+    expect(isKuaishouPinnedWork(w({ photo: { profileUserTopPhoto: '1' } }))).toBe(true)
+    expect(isKuaishouPinnedWork(w({ profileUserTopPhoto: true }))).toBe(true)
+    expect(isKuaishouPinnedWork(w({ photo: { profileUserTopPhoto: false } }))).toBe(false)
+    expect(isKuaishouPinnedWork(w({ photo: {} }))).toBe(false)
+    expect(isKuaishouPinnedWork(w(undefined))).toBe(false)
   })
 })
 

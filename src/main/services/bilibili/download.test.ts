@@ -5,11 +5,16 @@ const existing = new Set<string>()
 
 vi.mock('electron', () => ({ net: { fetch: vi.fn() } }))
 const createPost = vi.fn()
-vi.mock('../../database', () => ({
-  getSetting: (key: string) => settings[key] ?? '',
-  getPostByAwemeId: (id: string) => (existing.has(id) ? { aweme_id: id } : undefined),
-  createPost: (...args: unknown[]) => createPost(...args)
-}))
+vi.mock('../../database', async () => {
+  const { DatabaseSync } = await import('node:sqlite')
+  const db = new DatabaseSync(':memory:')
+  return {
+    getSetting: (key: string) => settings[key] ?? '',
+    getPostByAwemeId: (id: string) => (existing.has(id) ? { aweme_id: id } : undefined),
+    createPost: (...args: unknown[]) => createPost(...args),
+    getDatabase: () => db
+  }
+})
 vi.mock('../media', async () => {
   const { tmpdir } = await import('os')
   return { getDownloadPath: () => `${tmpdir()}/dym-bilibili-download-test` }
@@ -20,13 +25,18 @@ vi.mock('../../utils/ffmpeg-path', () => ({ ffmpegPath: 'ffmpeg' }))
 // 投稿列表按 30 个一页，从新到旧编号 BV0000000000 起
 const TOTAL = 75
 const bvid = (index: number): string => `BV${String(index).padStart(10, '0')}`
-const fetchPublicationPage = vi.fn(async (_mid: number, page: number) => ({
+const defaultPublication = async (_mid: number, page: number): Promise<{
+  videos: { bvid: string; title: string; description: string; pic: string; created: number }[]
+  total: number
+  pageSize: number
+}> => ({
   videos: Array.from({ length: 30 }, (_, i) => (page - 1) * 30 + i)
     .filter((index) => index < TOTAL)
     .map((index) => ({ bvid: bvid(index), title: '', description: '', pic: '', created: 0 })),
   total: TOTAL,
   pageSize: 30
-}))
+})
+const fetchPublicationPage = vi.fn(defaultPublication)
 
 // 默认详情一律失败，作品不会真正下载，只测挑选逻辑
 const fetchVideoDetail = vi.fn()
@@ -44,6 +54,7 @@ vi.mock('./client', () => ({
 }))
 
 const { net } = await import('electron')
+const testDb = (await import('../../database')).getDatabase()
 const { downloadBilibiliCreator } = await import('./download')
 
 const creator = { uid: '1', nickname: 'up', sec_uid: 'bili_1', platform_settings: '{}' } as never
@@ -142,5 +153,214 @@ describe('downloadBilibiliCreator 只能试看的作品', () => {
     expect(result).toMatchObject({ downloaded: 0, locked: 1 })
     expect(net.fetch).not.toHaveBeenCalled()
     expect(createPost).not.toHaveBeenCalled()
+  })
+})
+
+/** 只开封面下载：详情里 pic 为空时不下任何文件，但会正常入库并算下载成功 */
+const incrementalCreator = {
+  uid: '1',
+  nickname: 'up',
+  sec_uid: 'bili_1',
+  platform_settings: JSON.stringify({
+    downloadVideo: false,
+    downloadAudio: false,
+    downloadDanmaku: false,
+    downloadSubtitle: false,
+    downloadCover: true
+  })
+} as never
+
+const ANCHOR_TABLE = 'incremental_sync_state'
+
+function resetIncrementalTable(): void {
+  testDb.exec(`DROP TABLE IF EXISTS ${ANCHOR_TABLE}`)
+}
+
+function anchorsOf(scope = 'sync'): string[] | null {
+  const hasTable = testDb
+    .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?")
+    .get(ANCHOR_TABLE)
+  if (!hasTable) return null
+  const row = testDb
+    .prepare(`SELECT anchors FROM ${ANCHOR_TABLE} WHERE platform = ? AND sec_uid = ? AND scope = ?`)
+    .get('bilibili', 'bili_1', scope) as { anchors?: string } | undefined
+  return row?.anchors ? (JSON.parse(row.anchors) as string[]) : null
+}
+
+function seedAnchors(ids: string[], scope = 'sync'): void {
+  testDb.exec(`
+    CREATE TABLE IF NOT EXISTS ${ANCHOR_TABLE} (
+      platform TEXT NOT NULL, sec_uid TEXT NOT NULL, scope TEXT NOT NULL,
+      anchors TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL,
+      PRIMARY KEY (platform, sec_uid, scope)
+    )
+  `)
+  testDb
+    .prepare(
+      `INSERT INTO ${ANCHOR_TABLE} (platform, sec_uid, scope, anchors, revision, updated_at)
+       VALUES (?, ?, ?, ?, 0, 1)`
+    )
+    .run('bilibili', 'bili_1', scope, JSON.stringify(ids))
+}
+
+function setPublicationList(ids: string[], pageSize: number): void {
+  const total = ids.length
+  fetchPublicationPage.mockImplementation(async (_mid: number, page: number) => ({
+    videos: ids
+      .slice((page - 1) * pageSize, page * pageSize)
+      .map((id) => ({ bvid: id, title: '', description: '', pic: '', created: 0 })),
+    total,
+    pageSize
+  }))
+}
+
+function runIncremental(
+  options: { limit?: number; fullSync?: boolean; scope?: string } = {}
+): ReturnType<typeof downloadBilibiliCreator> {
+  return downloadBilibiliCreator(incrementalCreator, {
+    limit: options.limit ?? 0,
+    concurrency: 1,
+    isAborted: () => false,
+    fullSync: options.fullSync,
+    scope: options.scope
+  })
+}
+
+describe('downloadBilibiliCreator 增量同步', () => {
+  beforeEach(() => {
+    for (const key of Object.keys(settings)) delete settings[key]
+    existing.clear()
+    createPost.mockReset().mockImplementation((post: { aweme_id?: string }) => {
+      if (post?.aweme_id) existing.add(post.aweme_id)
+    })
+    fetchPublicationPage.mockReset().mockImplementation(defaultPublication)
+    fetchVideoDetail.mockReset().mockImplementation(async (input: { bvid: string }) =>
+      detail({ bvid: input.bvid })
+    )
+    resetIncrementalTable()
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+    vi.spyOn(console, 'warn').mockImplementation(() => {})
+  })
+
+  it('首次无锚点：完整翻到自然末尾且下载成功后才提交基线', async () => {
+    const ids = [bvid(0), bvid(1), bvid(2)]
+    setPublicationList(ids, 3)
+    const result = await runIncremental({ scope: 'sync' })
+    expect(result).toMatchObject({ downloaded: 3, aborted: false })
+    expect(fetchPublicationPage).toHaveBeenCalledTimes(1)
+    expect(anchorsOf('sync')).toEqual(ids)
+  })
+
+  it('跨重启命中两个旧锚点后不再请求下一页，成功后更新锚点', async () => {
+    const anchors = [bvid(2), bvid(3)]
+    seedAnchors(anchors, 'sync')
+    for (const id of anchors) existing.add(id)
+    const ids = [bvid(0), bvid(1), anchors[0], anchors[1], bvid(4), bvid(5), bvid(6)]
+    setPublicationList(ids, 3)
+    const result = await runIncremental({ scope: 'sync' })
+    // 边界页仍要整页消费完：第 2 页里锚点之后的新作品也要下载
+    expect(result).toMatchObject({ downloaded: 4, skipped: 2, aborted: false })
+    // 第 1 页只命中 1 个旧锚点，继续；第 2 页命中第 2 个旧锚点即停，不请求第 3 页
+    expect(fetchPublicationPage).toHaveBeenCalledTimes(2)
+    expect(anchorsOf('sync')?.slice(0, 4)).toEqual([bvid(0), bvid(1), anchors[0], anchors[1]])
+  })
+
+  it('fullSync 绕过提前结束，翻到自然末尾才提交', async () => {
+    const anchors = [bvid(2), bvid(3)]
+    seedAnchors(anchors, 'sync')
+    for (const id of anchors) existing.add(id)
+    const ids = [bvid(0), bvid(1), anchors[0], anchors[1], bvid(4), bvid(5), bvid(6), bvid(7)]
+    setPublicationList(ids, 3)
+    const result = await runIncremental({ scope: 'sync', fullSync: true })
+    expect(result).toMatchObject({ downloaded: 6, skipped: 2, aborted: false })
+    expect(fetchPublicationPage).toHaveBeenCalledTimes(3)
+    expect(anchorsOf('sync')).toEqual(ids)
+  })
+
+  it('限额截断（页中或页尾未到边界）不提交', async () => {
+    setPublicationList(
+      [bvid(0), bvid(1), bvid(2), bvid(3), bvid(4), bvid(5), bvid(6)],
+      3
+    )
+    await runIncremental({ limit: 2, scope: 'sync' })
+    expect(anchorsOf('sync')).toBeNull()
+    await runIncremental({ limit: 3, scope: 'sync' })
+    expect(anchorsOf('sync')).toBeNull()
+  })
+
+  it('下载失败不提交，下次重试成功才提交', async () => {
+    const ids = [bvid(0), bvid(1)]
+    setPublicationList(ids, 2)
+    fetchVideoDetail.mockImplementation(async (input: { bvid: string }) => {
+      if (input.bvid === ids[0]) throw new Error('network down')
+      return detail({ bvid: input.bvid })
+    })
+    const first = await runIncremental({ scope: 'sync' })
+    expect(first).toMatchObject({ downloaded: 1 })
+    expect(anchorsOf('sync')).toBeNull()
+    fetchVideoDetail.mockImplementation(async (input: { bvid: string }) =>
+      detail({ bvid: input.bvid })
+    )
+    const second = await runIncremental({ scope: 'sync' })
+    expect(second).toMatchObject({ downloaded: 1, aborted: false })
+    expect(anchorsOf('sync')).toEqual(ids)
+  })
+
+  it('翻页中途取消不提交', async () => {
+    setPublicationList([bvid(0), bvid(1), bvid(2), bvid(3), bvid(4), bvid(5)], 3)
+    let aborted = false
+    const result = await downloadBilibiliCreator(incrementalCreator, {
+      limit: 0,
+      concurrency: 1,
+      isAborted: () => aborted,
+      scope: 'sync',
+      onProgress: (event) => {
+        if (event.phase === 'fetch' && event.message.startsWith('已获取')) aborted = true
+      }
+    })
+    expect(result.aborted).toBe(true)
+    expect(anchorsOf('sync')).toBeNull()
+  })
+
+  it('下载阶段中断不提交', async () => {
+    const ids = [bvid(0), bvid(1)]
+    setPublicationList(ids, 2)
+    let aborted = false
+    fetchVideoDetail.mockImplementation(async (input: { bvid: string }) => {
+      aborted = true
+      return detail({ bvid: input.bvid })
+    })
+    const result = await downloadBilibiliCreator(incrementalCreator, {
+      limit: 0,
+      concurrency: 1,
+      isAborted: () => aborted,
+      scope: 'sync'
+    })
+    expect(result).toMatchObject({ downloaded: 1, aborted: true })
+    expect(anchorsOf('sync')).toBeNull()
+  })
+
+  it('充电专属试看（locked）不算失败，不阻止自然末尾提交', async () => {
+    const ids = [bvid(0), bvid(1)]
+    setPublicationList(ids, 2)
+    fetchVideoDetail.mockImplementation(async (input: { bvid: string }) =>
+      detail({ bvid: input.bvid, chargeLocked: input.bvid === ids[0] })
+    )
+    const result = await runIncremental({ scope: 'sync' })
+    expect(result).toMatchObject({ downloaded: 1, locked: 1, aborted: false })
+    expect(anchorsOf('sync')).toEqual(ids)
+  })
+
+  it('不同 scope 的锚点互不覆盖：sync 的锚点不会让 task:1 提前停止', async () => {
+    const anchors = [bvid(2), bvid(3)]
+    seedAnchors(anchors, 'sync')
+    for (const id of anchors) existing.add(id)
+    const ids = [bvid(0), bvid(1), anchors[0], anchors[1], bvid(4), bvid(5), bvid(6)]
+    setPublicationList(ids, 3)
+    const result = await runIncremental({ scope: 'task:1' })
+    expect(result).toMatchObject({ downloaded: 5, skipped: 2, aborted: false })
+    expect(fetchPublicationPage).toHaveBeenCalledTimes(3)
+    expect(anchorsOf('sync')).toEqual(anchors)
+    expect(anchorsOf('task:1')).toEqual(ids)
   })
 })

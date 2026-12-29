@@ -121,7 +121,8 @@ const taskAPI = {
 }
 
 const downloadAPI = {
-  start: (taskId: number): Promise<void> => ipcRenderer.invoke('download:start', taskId),
+  start: (taskId: number, options?: { fullSync?: boolean }): Promise<void> =>
+    ipcRenderer.invoke('download:start', taskId, options),
   stop: (taskId: number): Promise<void> => ipcRenderer.invoke('download:stop', taskId),
   isRunning: (taskId: number): Promise<boolean> => ipcRenderer.invoke('download:isRunning', taskId),
   onProgress: (callback: (progress: DownloadProgress) => void): (() => void) => {
@@ -133,13 +134,17 @@ const downloadAPI = {
 }
 
 const syncAPI = {
-  start: (userId: number): Promise<void> => ipcRenderer.invoke('sync:start', userId),
+  start: (userId: number, options?: { fullSync?: boolean }): Promise<void> =>
+    ipcRenderer.invoke('sync:start', userId, options),
   stop: (userId: number): Promise<void> => ipcRenderer.invoke('sync:stop', userId),
   isRunning: (userId: number): Promise<boolean> => ipcRenderer.invoke('sync:isRunning', userId),
   getAnySyncing: (): Promise<number | null> => ipcRenderer.invoke('sync:getAnySyncing'),
   getAllSyncing: (): Promise<number[]> => ipcRenderer.invoke('sync:getAllSyncing'),
-  startBatch: (userIds: number[]): Promise<BatchSyncStartResult> =>
-    ipcRenderer.invoke('sync:startBatch', userIds),
+  startBatch: (
+    userIds: number[],
+    options?: { fullSync?: boolean }
+  ): Promise<BatchSyncStartResult> =>
+    ipcRenderer.invoke('sync:startBatch', userIds, options),
   getBatchState: (): Promise<BatchSyncProgress | null> => ipcRenderer.invoke('sync:getBatchState'),
   onBatchProgress: (callback: (progress: BatchSyncProgress) => void): (() => void) => {
     const handler = (_event: Electron.IpcRendererEvent, progress: BatchSyncProgress): void =>

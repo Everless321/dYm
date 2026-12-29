@@ -19,7 +19,10 @@ function publish(state: BatchSyncProgress): void {
   }
 }
 
-export function startBatch(input: unknown): BatchSyncStartResult {
+export function startBatch(
+  input: unknown,
+  options?: { fullSync?: boolean }
+): BatchSyncStartResult {
   if (!Array.isArray(input) || input.some((id) => !Number.isSafeInteger(id) || id <= 0))
     throw new Error('创作者列表无效')
   if (batch?.status === 'running')
@@ -28,6 +31,7 @@ export function startBatch(input: unknown): BatchSyncStartResult {
   const queue = ids.filter((id) => !isUserSyncing(id))
   const skippedRunning = ids.length - queue.length
   const total = ids.length
+  const fullSync = options?.fullSync === true
   if (!queue.length)
     return {
       started: false,
@@ -47,11 +51,11 @@ export function startBatch(input: unknown): BatchSyncStartResult {
     startedAt: Date.now()
   }
   publish(state)
-  void run(queue, state)
+  void run(queue, state, fullSync)
   return { started: true, total, skippedRunning }
 }
 
-async function run(ids: number[], state: BatchSyncProgress): Promise<void> {
+async function run(ids: number[], state: BatchSyncProgress, fullSync: boolean): Promise<void> {
   for (const id of ids) {
     try {
       const user = getUserById(id)
@@ -62,7 +66,7 @@ async function run(ids: number[], state: BatchSyncProgress): Promise<void> {
       state.currentUserId = id
       state.currentNickname = user.nickname
       publish(state)
-      const result = await startUserSync(id, { source: 'manual', trigger: 'batch' })
+      const result = await startUserSync(id, { source: 'manual', trigger: 'batch', fullSync })
       if (result.status === 'completed') state.succeeded++
       else if (result.status === 'cancelled') state.skipped++
       else state.failed++

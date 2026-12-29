@@ -366,11 +366,14 @@ export default function UsersPage() {
     }
   }, [])
 
-  const syncMatching = async (): Promise<void> => {
+  const syncMatching = async (fullSync = false): Promise<void> => {
     if (batchBusy || !filteredUsers.length) return
     setRequestingBatch(true)
     try {
-      const result = await window.api.sync.startBatch(filteredUsers.map((user) => user.id))
+      const result = await window.api.sync.startBatch(
+        filteredUsers.map((user) => user.id),
+        { fullSync }
+      )
       if (!result.started) toast.info(result.reason || '批量同步未启动')
     } catch (error) {
       toast.error(`批量同步未启动：${(error as Error).message}`)
@@ -718,11 +721,11 @@ export default function UsersPage() {
     }
   }
 
-  const handleStartSync = async (user: DbUser) => {
+  const handleStartSync = async (user: DbUser, fullSync = false) => {
     if (syncingUserIds.has(user.id)) return
     try {
       setSyncingUserIds((prev) => new Set(prev).add(user.id))
-      await window.api.sync.start(user.id)
+      await window.api.sync.start(user.id, { fullSync })
     } catch (error) {
       setSyncingUserIds((prev) => {
         const next = new Set(prev)
@@ -777,7 +780,7 @@ export default function UsersPage() {
             <Button
               variant="outline"
               disabled={batchBusy || !filteredUsers.length}
-              onClick={syncMatching}
+              onClick={() => void syncMatching(false)}
             >
               {batchBusy ? (
                 <Loader2 className="mr-2 size-4 animate-spin" />
@@ -787,6 +790,15 @@ export default function UsersPage() {
               {batchBusy
                 ? '正在同步'
                 : `${hasFilter ? '同步筛选结果' : '同步全部'}（${filteredUsers.length}）`}
+            </Button>
+            <Button
+              variant="outline"
+              disabled={batchBusy || !filteredUsers.length}
+              onClick={() => void syncMatching(true)}
+              title="忽略增量边界，完整重扫（仍受原筛选与下载上限约束）"
+            >
+              <RotateCcw className="mr-2 size-4" />
+              {hasFilter ? '全量同步筛选结果' : '全量同步全部'}（{filteredUsers.length}）
             </Button>
             <Button
               onClick={() => setOpen(true)}
@@ -957,7 +969,7 @@ export default function UsersPage() {
                   <div className="w-40 text-center">本次同步</div>
                   <div className="w-24 text-center">同步</div>
                   <div className="w-20 text-center">首页</div>
-                  <div className="w-44 text-right">操作</div>
+                  <div className="w-56 text-right">操作</div>
                 </div>
 
                 {/* Table Body */}
@@ -1058,7 +1070,7 @@ export default function UsersPage() {
                         />
                       </div>
                       <div
-                        className="w-44 flex justify-end gap-1 opacity-60 group-hover:opacity-100 transition-opacity"
+                        className="w-56 flex justify-end gap-1 opacity-60 group-hover:opacity-100 transition-opacity"
                         onClick={(e) => e.stopPropagation()}
                       >
                         {syncingUserIds.has(user.id) ? (
@@ -1082,6 +1094,17 @@ export default function UsersPage() {
                             <Play className="h-4 w-4" />
                           </Button>
                         )}
+                        <Button
+                          variant="ghost"
+                          size="icon"
+                          className="h-8 w-8 text-[#6E6E73] hover:text-[#0A84FF]"
+                          onClick={() => handleStartSync(user, true)}
+                          disabled={syncingUserIds.has(user.id)}
+                          title="全量同步"
+                          aria-label={`全量同步：${user.nickname}`}
+                        >
+                          <RotateCcw className="h-4 w-4" />
+                        </Button>
                         <Button
                           variant="ghost"
                           size="icon"
@@ -1186,6 +1209,7 @@ export default function UsersPage() {
               onEdit={handleOpenEdit}
               onDelete={(u) => setDeleteConfirm({ id: u.id, nickname: u.nickname })}
               onStartSync={handleStartSync}
+              onStartFullSync={(user) => handleStartSync(user, true)}
               onStopSync={handleStopSync}
               onClose={() => setDetailUser(null)}
             />

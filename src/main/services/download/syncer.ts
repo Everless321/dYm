@@ -20,11 +20,30 @@ import { fetchUserPostPages } from '../douyin/user-post'
 import { downloadFromPool, lookupPool, sharePostList } from '../pool/share'
 import { emitPanelProgress } from '../panel/progress'
 import { isBackfillLimitMode } from './limit-mode'
+import { createIncrementalScan } from './incremental'
 import { normalizeCreatorPlatform } from '../../../shared/platforms'
 
 import { downloadBilibiliCreator, lockedNote, readBilibiliConcurrency } from '../bilibili/download'
 import { downloadKuaishouCreator, readKuaishouConcurrency } from '../kuaishou/download'
 import { emitSyncLog, type SyncLogCounts, type SyncLogLevel, type SyncLogSource } from '../sync-log'
+
+/** 平台置顶标记：与 toAwemeDataList() 同顺序取原始 aweme_list[i].is_top */
+function pinnedFlagsOfPage(page: { toRaw?: () => unknown }): boolean[] {
+  try {
+    const raw =
+      typeof page.toRaw === 'function'
+        ? (page.toRaw() as { aweme_list?: unknown } | undefined)
+        : undefined
+    const list = raw?.aweme_list
+    if (!Array.isArray(list)) return []
+    return list.map((item) => {
+      const flag = (item as { is_top?: unknown } | null)?.is_top
+      return flag === 1 || flag === true || flag === '1'
+    })
+  } catch {
+    return []
+  }
+}
 
 /** 同步触发来源：手动 / 定时调度 */
 export type SyncSource = 'manual' | 'schedule'
@@ -63,6 +82,8 @@ export interface StartUserSyncOptions {
   source?: SyncSource
   /** 同步日志来源；批量同步传 'batch'，不传则跟随 source */
   trigger?: SyncTrigger
+  /** 手动强制全量：true 时绕过增量提前结束；默认（缺省/false）增量 */
+  fullSync?: boolean
 }
 
 interface UserSyncLogInput {
@@ -106,6 +127,7 @@ export async function startUserSync(
 ): Promise<SyncResult> {
   const source: SyncSource = options.source ?? 'manual'
   const trigger: SyncTrigger = options.trigger ?? source
+  const fullSync = options.fullSync === true
   console.log(`[Syncer] Starting sync for user ID: ${userId}`)
 
   const user = getUserById(userId)
@@ -122,7 +144,7 @@ export async function startUserSync(
 
   const platform = normalizeCreatorPlatform(user.platform)
   if (platform === 'bilibili' || platform === 'kuaishou') {
-    return syncPlatformUser(user, source, trigger, platform)
+    return syncPlatformUser(user, source, trigger, platform, fullSync)
   }
 
   const cookie = getSetting('douyin_cookie')
@@ -223,33 +245,56 @@ export async function startUserSync(
     const listed: Parameters<typeof sharePostList>[1] = []
     const seen = new Set<string>()
 
+    const scan = createIncrementalScan({
+      platform: 'douyin',
+      secUid: user.sec_uid,
+      fullSync,
+      scope: 'sync'
+    })
+    // 共享池“完整列表”标记：只有真正翻到平台末页且未受下载上限限制时才为 true
+    let platformEndOfList = false
+
     console.log(`[Syncer] Starting to fetch videos for ${user.nickname}`)
     // 直连优先，被 Argus 拦（403「Uifid Not Found」）时自动补 uifid 或改走页面上下文
     for await (const postFilter of fetchUserPostPages(user.sec_uid, { maxCounts })) {
-      if (syncState?.abort) break
+      if (syncState?.abort) {
+        scan.markIncomplete('cancelled')
+        break
+      }
       // 风控时抖音有两种返回，polydl 都不会抛错，不检查就会被当成「无新作品」并更新 last_sync_at：
       // - HTTP 403 + 非 JSON 响应体：解析不出 status_code，statusCode 为 null
       // - status_code≠0 且 aweme_list 为空的合法 JSON
       if (postFilter.statusCode === null) {
         const detail = await diagnoseUserPost(user.sec_uid)
         recordDouyinRisk(detail)
+        scan.markIncomplete('risk')
         throw new Error(
           `抖音接口没有返回有效 JSON（${detail}），多半是被风控拦截，请重新登录后重试`
         )
       }
       if (postFilter.statusCode !== 0) {
         recordDouyinRisk(`抖音接口返回 status_code=${postFilter.statusCode}`)
+        scan.markIncomplete('risk')
         throw new Error(
           `抖音接口返回 status_code=${postFilter.statusCode}，通常是 Cookie 失效或触发风控，请重新登录后重试`
         )
       }
 
       const awemeList = postFilter.toAwemeDataList()
+      const pinnedFlags = pinnedFlagsOfPage(postFilter)
       listed.push(...awemeList)
-      for (const awemeData of awemeList) {
-        if (syncState?.abort) break
-
+      let pageTruncated = false
+      let hitLimit = false
+      for (let i = 0; i < awemeList.length; i++) {
+        if (syncState?.abort) {
+          pageTruncated = true
+          break
+        }
+        const awemeData = awemeList[i]
         const awemeId = awemeData.awemeId
+        // 增量扫描：排除本地已有和去重之前，按平台返回顺序上报每个实际取回的作品
+        if (awemeId) scan.visit(awemeId, pinnedFlags[i] === true)
+
         if (!awemeId || seen.has(awemeId)) continue
         seen.add(awemeId)
         fetchedCount++
@@ -276,33 +321,53 @@ export async function startUserSync(
         videosToDownload.push({ awemeId, awemeData })
 
         if (maxDownloadCount > 0 && videosToDownload.length >= maxDownloadCount) {
+          // 本页还有未取回的作品才算页中截断；恰好到页尾仍是完整一页
+          if (i < awemeList.length - 1) pageTruncated = true
+          hitLimit = true
           break
         }
       }
 
-      if (!syncState?.abort) {
-        sendProgress({
-          userId,
-          status: 'syncing',
-          nickname: user.nickname,
-          currentVideo: downloadedCount,
-          totalVideos: maxDownloadCount || user.aweme_count,
-          downloadedCount,
-          skippedCount,
-          fetchedCount,
-          message: `已获取 ${fetchedCount} 个作品...`
-        })
-      }
-
-      if (maxDownloadCount > 0 && videosToDownload.length >= maxDownloadCount) {
+      if (syncState?.abort) {
+        scan.endPage({ truncated: true })
+        scan.markIncomplete('cancelled')
         break
       }
+
+      // 整页取回并处理完之后才判定是否到达历史边界；页中截断不参与边界判定
+      let stopPaging = false
+      if (pageTruncated) {
+        scan.endPage({ truncated: true })
+        scan.markIncomplete('limit')
+      } else {
+        stopPaging = scan.endPage({ endOfList: postFilter.hasMore === false })
+        if (postFilter.hasMore === false) platformEndOfList = true
+      }
+
+      sendProgress({
+        userId,
+        status: 'syncing',
+        nickname: user.nickname,
+        currentVideo: downloadedCount,
+        totalVideos: maxDownloadCount || user.aweme_count,
+        downloadedCount,
+        skippedCount,
+        fetchedCount,
+        message: `已获取 ${fetchedCount} 个作品...`
+      })
+
+      if (pageTruncated) break
+      if (hitLimit) break
+      if (stopPaging) break
     }
 
-    // 不限数量时会一直翻到末尾；限数量时可能中途停下，不算翻到底
-    if (!syncState?.abort) sharePostList(user.sec_uid, listed, maxDownloadCount === 0)
+    // 共享池“完整列表”只在平台真实末页且无下载上限时为 true；增量提前停止、限额截断、取消都不算完整
+    if (!syncState?.abort) {
+      sharePostList(user.sec_uid, listed, platformEndOfList && maxDownloadCount === 0)
+    }
 
     if (syncState?.abort) {
+      scan.markIncomplete('cancelled')
       finishStatus = 'cancelled'
       updateUserSyncStatus(userId, 'idle', undefined, {
         fetched: fetchedCount,
@@ -348,6 +413,8 @@ export async function startUserSync(
 
     if (videosToDownload.length === 0) {
       console.log(`[Syncer] No new videos to download for ${user.nickname}`)
+      // 仅当无失败/取消/截断且已到自然末尾或历史边界时才会写盘，其余由 scan 内部拒绝
+      scan.commit()
       finishStatus = 'completed'
       const now = Math.floor(Date.now() / 1000)
       updateUserSyncStatus(userId, 'idle', now, {
@@ -518,6 +585,7 @@ export async function startUserSync(
     }
 
     if (syncState?.abort) {
+      scan.markIncomplete('cancelled')
       finishStatus = 'cancelled'
       updateUserSyncStatus(userId, 'idle', undefined, {
         fetched: fetchedCount,
@@ -545,7 +613,12 @@ export async function startUserSync(
         message: '同步已取消'
       })
     } else {
-      if (failedDownloads > 0) throw new Error(`${failedDownloads} 个作品下载失败`)
+      if (failedDownloads > 0) {
+        scan.markIncomplete('download-failed')
+        throw new Error(`${failedDownloads} 个作品下载失败`)
+      }
+      // 全部待下载成功、无取消/截断/风控且已到边界或自然末尾时写盘
+      scan.commit()
       finishStatus = 'completed'
       const now = Math.floor(Date.now() / 1000)
       updateUserSyncStatus(userId, 'idle', now, {
@@ -639,7 +712,8 @@ async function syncPlatformUser(
   user: NonNullable<ReturnType<typeof getUserById>>,
   source: SyncSource,
   trigger: SyncTrigger,
-  platform: 'bilibili' | 'kuaishou'
+  platform: 'bilibili' | 'kuaishou',
+  fullSync: boolean
 ): Promise<SyncResult> {
   const { id: userId, nickname } = user
   const context = { userId, nickname, trigger }
@@ -660,6 +734,8 @@ async function syncPlatformUser(
       concurrency: platform === 'bilibili' ? readBilibiliConcurrency() : readKuaishouConcurrency(),
       isAborted: () => runningSyncs.get(userId)?.abort === true,
       source: 'sync' as const,
+      fullSync,
+      scope: 'sync',
       onProgress: (event: {
         current: number
         total: number

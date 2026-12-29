@@ -9,6 +9,7 @@ import { createPost, getPostByAwemeId, getSetting, type DbUser } from '../../dat
 import { getDownloadPath } from '../media'
 import { emitPostDownloaded } from '../scripts/emit'
 import { isBackfillLimitMode } from '../download/limit-mode'
+import { createIncrementalScan } from '../download/incremental'
 import { ffmpegPath } from '../../utils/ffmpeg-path'
 import { runWithConcurrency } from '../../utils/concurrency'
 import {
@@ -49,6 +50,10 @@ export interface BilibiliDownloadHooks {
   onlyBvids?: string[]
   page?: number
   source?: 'task' | 'sync' | 'single'
+  /** 手动全量：绕过增量提前结束，翻到平台末尾。默认 false（增量） */
+  fullSync?: boolean
+  /** 增量锚点作用域，区分单人同步与不同下载任务，避免互相覆盖 */
+  scope?: string
   onProgress?: (event: BilibiliDownloadProgress) => void
 }
 
@@ -77,6 +82,9 @@ export async function downloadBilibiliCreator(
   const source = hooks.source ?? 'sync'
   let skipped = 0
   const pending: { bvid: string; page?: number }[] = []
+  let incremental: ReturnType<typeof createIncrementalScan> | null = null
+  let boundaryReached = false
+  let reachedListEnd = false
 
   if (hooks.onlyBvids && hooks.onlyBvids.length > 0) {
     for (const bvid of hooks.onlyBvids) {
@@ -99,6 +107,14 @@ export async function downloadBilibiliCreator(
     const limit = hooks.limit > 0 ? hooks.limit : 0
     // 与抖音一致：默认只看最新的 limit 个投稿；补齐模式才继续往旧的翻，凑够 limit 个未下载的
     const backfill = isBackfillLimitMode()
+    // 投稿列表（wbi/arc/search）没有置顶字段；置顶视频由独立的 top/arc 返回，不混在投稿列表里
+    const scan = createIncrementalScan({
+      platform: 'bilibili',
+      secUid: user.sec_uid,
+      fullSync: hooks.fullSync === true,
+      scope: hooks.scope
+    })
+    incremental = scan
     let examined = 0
     const enough = (): boolean =>
       limit > 0 && (backfill ? pending.length >= limit : examined >= limit)
@@ -107,9 +123,19 @@ export async function downloadBilibiliCreator(
     while (!hooks.isAborted()) {
       const batch = await fetchPublicationPage(Number(user.uid), page)
       total = batch.total
-      if (batch.videos.length === 0) break
+      if (batch.videos.length === 0) {
+        reachedListEnd = true
+        scan.endPage({ endOfList: true })
+        break
+      }
+      let pageComplete = true
+      // 先按平台返回顺序把整页实际取回的作品报给增量扫描（在排除本地已有/限额筛选之前）
+      for (const video of batch.videos) scan.visit(video.bvid, false)
       for (const video of batch.videos) {
-        if (enough()) break
+        if (enough()) {
+          pageComplete = false
+          break
+        }
         examined += 1
         if (getPostByAwemeId(video.bvid)) {
           skipped += 1
@@ -126,13 +152,19 @@ export async function downloadBilibiliCreator(
         phase: 'fetch',
         message: `已获取 ${skipped + pending.length} 个投稿...`
       })
+      const naturalEnd = page * batch.pageSize >= total
+      const truncated = !pageComplete || (!naturalEnd && enough())
+      boundaryReached = scan.endPage({ endOfList: naturalEnd, truncated })
+      if (naturalEnd) reachedListEnd = true
       if (enough()) break
-      if (page * batch.pageSize >= total) break
+      if (boundaryReached) break
+      if (naturalEnd) break
       page += 1
     }
   }
 
   if (hooks.isAborted()) {
+    incremental?.markIncomplete('cancelled')
     return { downloaded: 0, skipped, locked: 0, aborted: true }
   }
 
@@ -175,7 +207,18 @@ export async function downloadBilibiliCreator(
     }
   )
 
-  if (riskError) throw riskError
+  if (riskError) {
+    incremental?.markIncomplete('risk-control')
+    throw riskError
+  }
+  const failedDownloads = Math.max(0, finished - downloaded - locked)
+  if (incremental) {
+    if (hooks.isAborted()) incremental.markIncomplete('cancelled')
+    if (failedDownloads > 0) incremental.markIncomplete('download-failed')
+    if (!hooks.isAborted() && failedDownloads === 0 && (boundaryReached || reachedListEnd)) {
+      incremental.commit()
+    }
+  }
   return { downloaded, skipped, locked, aborted: hooks.isAborted() }
 }
 
