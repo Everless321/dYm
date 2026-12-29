@@ -21,12 +21,15 @@ import { downloadFromPool, lookupPool, sharePostList } from '../pool/share'
 import { emitPanelProgress } from '../panel/progress'
 import { isBackfillLimitMode } from './limit-mode'
 import { normalizeCreatorPlatform } from '../../../shared/platforms'
-import { bilibiliCookie } from '../bilibili/client'
+
 import { downloadBilibiliCreator, lockedNote, readBilibiliConcurrency } from '../bilibili/download'
 import { downloadKuaishouCreator, readKuaishouConcurrency } from '../kuaishou/download'
+import { emitSyncLog, type SyncLogCounts, type SyncLogLevel, type SyncLogSource } from '../sync-log'
 
 /** 同步触发来源：手动 / 定时调度 */
 export type SyncSource = 'manual' | 'schedule'
+/** 同步日志里的触发来源：手动 / 定时 / 批量同步 */
+export type SyncTrigger = SyncSource | 'batch'
 
 export interface SyncProgress {
   userId: number
@@ -36,6 +39,8 @@ export interface SyncProgress {
   totalVideos: number
   downloadedCount: number
   skippedCount: number
+  /** 本次已从平台获取的作品数（含已下载而跳过的） */
+  fetchedCount: number
   message: string
 }
 
@@ -53,10 +58,40 @@ export interface SyncResult {
 
 const runningSyncs: Map<number, SyncState> = new Map()
 
+export interface StartUserSyncOptions {
+  /** 遥测 / 既有调用方使用：手动或定时 */
+  source?: SyncSource
+  /** 同步日志来源；批量同步传 'batch'，不传则跟随 source */
+  trigger?: SyncTrigger
+}
+
+interface UserSyncLogInput {
+  userId: number
+  nickname: string
+  trigger: SyncTrigger
+  stage: string
+  level: SyncLogLevel
+  message: string
+  counts?: SyncLogCounts
+}
+
+function logUserSync(input: UserSyncLogInput): void {
+  emitSyncLog({
+    scope: 'user',
+    userId: input.userId,
+    userNickname: input.nickname,
+    source: input.trigger as SyncLogSource,
+    level: input.level,
+    stage: input.stage,
+    message: input.message,
+    counts: input.counts
+  })
+}
+
 function sendProgress(progress: SyncProgress): void {
   const windows = BrowserWindow.getAllWindows()
   for (const win of windows) {
-    win.webContents.send('sync:progress', progress)
+    if (!win.isDestroyed()) win.webContents.send('sync:progress', progress)
   }
   try {
     emitPanelProgress('sync', progress)
@@ -67,9 +102,10 @@ function sendProgress(progress: SyncProgress): void {
 
 export async function startUserSync(
   userId: number,
-  options: { source?: SyncSource } = {}
+  options: StartUserSyncOptions = {}
 ): Promise<SyncResult> {
   const source: SyncSource = options.source ?? 'manual'
+  const trigger: SyncTrigger = options.trigger ?? source
   console.log(`[Syncer] Starting sync for user ID: ${userId}`)
 
   const user = getUserById(userId)
@@ -84,16 +120,28 @@ export async function startUserSync(
     throw new Error('该用户正在同步中')
   }
 
-  if (normalizeCreatorPlatform(user.platform) === 'bilibili') {
-    return syncBilibiliUser(user, source)
-  }
-  if (normalizeCreatorPlatform(user.platform) === 'kuaishou') {
-    return syncKuaishouUser(user, source)
+  const platform = normalizeCreatorPlatform(user.platform)
+  if (platform === 'bilibili' || platform === 'kuaishou') {
+    return syncPlatformUser(user, source, trigger, platform)
   }
 
   const cookie = getSetting('douyin_cookie')
   if (!cookie) {
     console.log(`[Syncer] Cookie not configured`)
+    updateUserSyncStatus(userId, 'error', undefined, {
+      fetched: 0,
+      downloaded: 0,
+      outcome: 'failed'
+    })
+    logUserSync({
+      userId,
+      nickname: user.nickname,
+      trigger,
+      level: 'error',
+      stage: 'sync-failed',
+      message: '同步失败: 请先配置抖音 Cookie',
+      counts: { success: 0, skipped: 0, fetched: 0 }
+    })
     throw new Error('请先配置抖音 Cookie')
   }
   console.log(`[Syncer] Cookie found, length: ${cookie.length}`)
@@ -107,18 +155,27 @@ export async function startUserSync(
   const downloadPath = getDownloadPath()
   const userPath = join(downloadPath, user.sec_uid)
 
-  runningSyncs.set(userId, { abort: false })
-  updateUserSyncStatus(userId, 'syncing')
-
   const maxDownloadCount =
     user.max_download_count > 0 ? user.max_download_count : globalMaxDownloadCount
 
   let downloadedCount = 0
   let skippedCount = 0
+  let fetchedCount = 0
+  let failedDownloads = 0
   let finishStatus: 'completed' | 'cancelled' | 'failed' = 'failed'
   let failureMessage: string | undefined
 
   try {
+    runningSyncs.set(userId, { abort: false })
+    updateUserSyncStatus(userId, 'syncing')
+    logUserSync({
+      userId,
+      nickname: user.nickname,
+      trigger,
+      level: 'info',
+      stage: 'sync-start',
+      message: '开始同步'
+    })
     console.log(`[Syncer] Sending initial progress for ${user.nickname}`)
     sendProgress({
       userId,
@@ -128,6 +185,7 @@ export async function startUserSync(
       totalVideos: 0,
       downloadedCount: 0,
       skippedCount: 0,
+      fetchedCount: 0,
       message: `正在获取 ${user.nickname} 的作品列表...`
     })
 
@@ -163,6 +221,7 @@ export async function startUserSync(
     const videosToDownload: VideoToDownload[] = []
     // 共享计划：翻到的作品列表整体上传到共享池
     const listed: Parameters<typeof sharePostList>[1] = []
+    const seen = new Set<string>()
 
     console.log(`[Syncer] Starting to fetch videos for ${user.nickname}`)
     // 直连优先，被 Argus 拦（403「Uifid Not Found」）时自动补 uifid 或改走页面上下文
@@ -191,7 +250,9 @@ export async function startUserSync(
         if (syncState?.abort) break
 
         const awemeId = awemeData.awemeId
-        if (!awemeId) continue
+        if (!awemeId || seen.has(awemeId)) continue
+        seen.add(awemeId)
+        fetchedCount++
 
         const existing = getPostByAwemeId(awemeId)
         if (existing) {
@@ -205,7 +266,8 @@ export async function startUserSync(
               totalVideos: maxDownloadCount || user.aweme_count,
               downloadedCount,
               skippedCount,
-              message: `已跳过 ${skippedCount} 个已下载作品...`
+              fetchedCount,
+              message: `已获取 ${fetchedCount} 个作品，跳过 ${skippedCount} 个已下载...`
             })
           }
           continue
@@ -218,6 +280,20 @@ export async function startUserSync(
         }
       }
 
+      if (!syncState?.abort) {
+        sendProgress({
+          userId,
+          status: 'syncing',
+          nickname: user.nickname,
+          currentVideo: downloadedCount,
+          totalVideos: maxDownloadCount || user.aweme_count,
+          downloadedCount,
+          skippedCount,
+          fetchedCount,
+          message: `已获取 ${fetchedCount} 个作品...`
+        })
+      }
+
       if (maxDownloadCount > 0 && videosToDownload.length >= maxDownloadCount) {
         break
       }
@@ -228,7 +304,20 @@ export async function startUserSync(
 
     if (syncState?.abort) {
       finishStatus = 'cancelled'
-      updateUserSyncStatus(userId, 'idle')
+      updateUserSyncStatus(userId, 'idle', undefined, {
+        fetched: fetchedCount,
+        downloaded: downloadedCount,
+        outcome: 'cancelled'
+      })
+      logUserSync({
+        userId,
+        nickname: user.nickname,
+        trigger,
+        level: 'warn',
+        stage: 'sync-cancelled',
+        message: '同步已取消',
+        counts: { success: downloadedCount, skipped: skippedCount, fetched: fetchedCount }
+      })
       sendProgress({
         userId,
         status: 'stopped',
@@ -237,10 +326,21 @@ export async function startUserSync(
         totalVideos: 0,
         downloadedCount,
         skippedCount,
+        fetchedCount,
         message: '同步已取消'
       })
       return { status: finishStatus, downloaded: downloadedCount, skipped: skippedCount }
     }
+
+    logUserSync({
+      userId,
+      nickname: user.nickname,
+      trigger,
+      level: 'info',
+      stage: 'sync-fetch',
+      message: `已获取 ${fetchedCount} 个作品，其中 ${skippedCount} 个已下载`,
+      counts: { fetched: fetchedCount, skipped: skippedCount }
+    })
 
     console.log(
       `[Syncer] Fetch complete. Videos to download: ${videosToDownload.length}, skipped: ${skippedCount}`
@@ -250,7 +350,20 @@ export async function startUserSync(
       console.log(`[Syncer] No new videos to download for ${user.nickname}`)
       finishStatus = 'completed'
       const now = Math.floor(Date.now() / 1000)
-      updateUserSyncStatus(userId, 'idle', now)
+      updateUserSyncStatus(userId, 'idle', now, {
+        fetched: fetchedCount,
+        downloaded: 0,
+        outcome: 'completed'
+      })
+      logUserSync({
+        userId,
+        nickname: user.nickname,
+        trigger,
+        level: 'success',
+        stage: 'sync-done',
+        message: `同步完成，零新增，跳过 ${skippedCount} 个已下载`,
+        counts: { success: 0, skipped: skippedCount, fetched: fetchedCount }
+      })
       sendProgress({
         userId,
         status: 'completed',
@@ -259,6 +372,7 @@ export async function startUserSync(
         totalVideos: 0,
         downloadedCount: 0,
         skippedCount,
+        fetchedCount,
         message: `${user.nickname} 无新作品，跳过 ${skippedCount} 个已下载`
       })
       return { status: finishStatus, downloaded: downloadedCount, skipped: skippedCount }
@@ -270,6 +384,16 @@ export async function startUserSync(
     const batchSize = videoConcurrency
     const batchDelayMs = 3000
 
+    logUserSync({
+      userId,
+      nickname: user.nickname,
+      trigger,
+      level: 'info',
+      stage: 'sync-download',
+      message: `开始下载 ${totalToDownload} 个新作品`,
+      counts: { fetched: fetchedCount, skipped: skippedCount, total: totalToDownload }
+    })
+
     sendProgress({
       userId,
       status: 'syncing',
@@ -278,6 +402,7 @@ export async function startUserSync(
       totalVideos: totalToDownload,
       downloadedCount: 0,
       skippedCount,
+      fetchedCount,
       message: `开始下载 ${totalToDownload} 个视频...`
     })
 
@@ -296,6 +421,7 @@ export async function startUserSync(
         totalVideos: totalToDownload,
         downloadedCount,
         skippedCount,
+        fetchedCount,
         message: `正在下载第 ${batchNum}/${totalBatches} 批...`
       })
 
@@ -359,7 +485,9 @@ export async function startUserSync(
         })
       )
 
-      downloadedCount += batchResults.filter(Boolean).length
+      const batchDownloaded = batchResults.filter(Boolean).length
+      downloadedCount += batchDownloaded
+      failedDownloads += batch.length - batchDownloaded
 
       sendProgress({
         userId,
@@ -369,6 +497,7 @@ export async function startUserSync(
         totalVideos: totalToDownload,
         downloadedCount,
         skippedCount,
+        fetchedCount,
         message: `已完成 ${downloadedCount}/${totalToDownload}`
       })
 
@@ -381,6 +510,7 @@ export async function startUserSync(
           totalVideos: totalToDownload,
           downloadedCount,
           skippedCount,
+          fetchedCount,
           message: `休息 ${batchDelayMs / 1000} 秒...`
         })
         await new Promise((resolve) => setTimeout(resolve, batchDelayMs))
@@ -389,7 +519,20 @@ export async function startUserSync(
 
     if (syncState?.abort) {
       finishStatus = 'cancelled'
-      updateUserSyncStatus(userId, 'idle')
+      updateUserSyncStatus(userId, 'idle', undefined, {
+        fetched: fetchedCount,
+        downloaded: downloadedCount,
+        outcome: 'cancelled'
+      })
+      logUserSync({
+        userId,
+        nickname: user.nickname,
+        trigger,
+        level: 'warn',
+        stage: 'sync-cancelled',
+        message: '同步已取消',
+        counts: { success: downloadedCount, skipped: skippedCount, fetched: fetchedCount }
+      })
       sendProgress({
         userId,
         status: 'stopped',
@@ -398,13 +541,36 @@ export async function startUserSync(
         totalVideos: totalToDownload,
         downloadedCount,
         skippedCount,
+        fetchedCount,
         message: '同步已取消'
       })
     } else {
+      if (failedDownloads > 0) throw new Error(`${failedDownloads} 个作品下载失败`)
       finishStatus = 'completed'
       const now = Math.floor(Date.now() / 1000)
-      updateUserSyncStatus(userId, 'idle', now)
+      updateUserSyncStatus(userId, 'idle', now, {
+        fetched: fetchedCount,
+        downloaded: downloadedCount,
+        outcome: 'completed'
+      })
       const skipMsg = skippedCount > 0 ? `，跳过 ${skippedCount} 个已下载` : ''
+      logUserSync({
+        userId,
+        nickname: user.nickname,
+        trigger,
+        level: 'success',
+        stage: 'sync-done',
+        message:
+          downloadedCount > 0
+            ? `同步完成，新增 ${downloadedCount} 个${skipMsg}`
+            : `同步完成，零新增${skipMsg}`,
+        counts: {
+          success: downloadedCount,
+          skipped: skippedCount,
+          fetched: fetchedCount,
+          failed: failedDownloads > 0 ? failedDownloads : undefined
+        }
+      })
       sendProgress({
         userId,
         status: 'completed',
@@ -413,6 +579,7 @@ export async function startUserSync(
         totalVideos: downloadedCount,
         downloadedCount,
         skippedCount,
+        fetchedCount,
         message: `${user.nickname} 同步完成，新下载 ${downloadedCount} 个${skipMsg}`
       })
     }
@@ -420,7 +587,25 @@ export async function startUserSync(
     finishStatus = 'failed'
     failureMessage = (error as Error).message
     console.error(`[Syncer] Error syncing user ${user.nickname}:`, error)
-    updateUserSyncStatus(userId, 'error')
+    updateUserSyncStatus(userId, 'error', undefined, {
+      fetched: fetchedCount,
+      downloaded: downloadedCount,
+      outcome: 'failed'
+    })
+    logUserSync({
+      userId,
+      nickname: user.nickname,
+      trigger,
+      level: 'error',
+      stage: 'sync-failed',
+      message: `同步失败: ${failureMessage}`,
+      counts: {
+        success: downloadedCount,
+        skipped: skippedCount,
+        fetched: fetchedCount,
+        failed: failedDownloads > 0 ? failedDownloads : undefined
+      }
+    })
     sendProgress({
       userId,
       status: 'failed',
@@ -429,6 +614,7 @@ export async function startUserSync(
       totalVideos: 0,
       downloadedCount,
       skippedCount,
+      fetchedCount,
       message: `同步失败: ${(error as Error).message}`
     })
   } finally {
@@ -449,179 +635,106 @@ export async function startUserSync(
   }
 }
 
-async function syncBilibiliUser(
+async function syncPlatformUser(
   user: NonNullable<ReturnType<typeof getUserById>>,
-  source: SyncSource
+  source: SyncSource,
+  trigger: SyncTrigger,
+  platform: 'bilibili' | 'kuaishou'
 ): Promise<SyncResult> {
-  if (!bilibiliCookie()) throw new Error('请先配置哔哩哔哩 Cookie')
-
-  const userId = user.id
+  const { id: userId, nickname } = user
+  const context = { userId, nickname, trigger }
+  let downloaded = 0,
+    skipped = 0,
+    fetched = 0,
+    locked = 0
+  let status: SyncResult['status'] = 'failed'
+  let error: string | undefined
+  let notice = ''
   runningSyncs.set(userId, { abort: false })
-  updateUserSyncStatus(userId, 'syncing')
-
-  const globalMax = Math.max(0, parseInt(getSetting('max_download_count') || '0') || 0)
-  const limit = user.max_download_count > 0 ? user.max_download_count : globalMax
-  const concurrency = readBilibiliConcurrency()
-  let downloaded = 0
-  let skipped = 0
-  let locked = 0
-  let finishStatus: SyncResult['status'] = 'failed'
-  let failureMessage: string | undefined
-
   try {
-    const result = await downloadBilibiliCreator(user, {
-      limit,
-      concurrency,
+    updateUserSyncStatus(userId, 'syncing')
+    logUserSync({ ...context, stage: 'sync-start', level: 'info', message: '开始同步' })
+    const globalMax = Math.max(0, parseInt(getSetting('max_download_count') || '0') || 0)
+    const hooks = {
+      limit: user.max_download_count > 0 ? user.max_download_count : globalMax,
+      concurrency: platform === 'bilibili' ? readBilibiliConcurrency() : readKuaishouConcurrency(),
       isAborted: () => runningSyncs.get(userId)?.abort === true,
-      source: 'sync',
-      onProgress: (event) =>
+      source: 'sync' as const,
+      onProgress: (event: {
+        current: number
+        total: number
+        downloaded: number
+        skipped: number
+        fetched?: number
+        message: string
+      }) => {
+        downloaded = event.downloaded
+        skipped = event.skipped
+        fetched = event.fetched ?? fetched
         sendProgress({
           userId,
+          nickname,
           status: 'syncing',
-          nickname: user.nickname,
           currentVideo: event.current,
           totalVideos: event.total,
-          downloadedCount: event.downloaded,
-          skippedCount: event.skipped,
+          downloadedCount: downloaded,
+          skippedCount: skipped,
+          fetchedCount: fetched,
           message: event.message
         })
-    })
+      }
+    }
+    const result =
+      platform === 'bilibili'
+        ? await downloadBilibiliCreator(user, hooks)
+        : await downloadKuaishouCreator(user, hooks)
     downloaded = result.downloaded
     skipped = result.skipped
-    locked = result.locked
-    if (result.aborted) {
-      finishStatus = 'cancelled'
-      updateUserSyncStatus(userId, 'idle')
-      sendProgress({
-        userId,
-        status: 'stopped',
-        nickname: user.nickname,
-        currentVideo: downloaded,
-        totalVideos: downloaded + skipped,
-        downloadedCount: downloaded,
-        skippedCount: skipped,
-        message: '同步已取消'
-      })
-    } else {
-      finishStatus = 'completed'
-      updateUserSyncStatus(userId, 'idle', Math.floor(Date.now() / 1000))
-      const skipMsg = skipped > 0 ? `，跳过 ${skipped} 个已下载` : ''
-      sendProgress({
-        userId,
-        status: 'completed',
-        nickname: user.nickname,
-        currentVideo: downloaded,
-        totalVideos: downloaded,
-        downloadedCount: downloaded,
-        skippedCount: skipped,
-        message: `${user.nickname} 同步完成，新下载 ${downloaded} 个${skipMsg}${lockedNote(locked)}`
-      })
-    }
-  } catch (error) {
-    finishStatus = 'failed'
-    failureMessage = (error as Error).message
-    console.error(`[Syncer] Error syncing bilibili user ${user.nickname}:`, error)
-    updateUserSyncStatus(userId, 'error')
-    sendProgress({
-      userId,
-      status: 'failed',
-      nickname: user.nickname,
-      currentVideo: downloaded,
-      totalVideos: 0,
-      downloadedCount: downloaded,
-      skippedCount: skipped,
-      message: `同步失败: ${failureMessage}`
-    })
+    if ('locked' in result) locked = Number(result.locked)
+    if ('notice' in result && result.notice) notice = String(result.notice)
+    status = result.aborted ? 'cancelled' : 'completed'
+    const failed = fetched - skipped - downloaded - locked
+    if (!result.aborted && (failed > 0 || notice))
+      throw new Error(notice || `${failed} 个作品下载失败`)
+  } catch (cause) {
+    status = 'failed'
+    error = cause instanceof Error ? cause.message : String(cause)
   } finally {
     runningSyncs.delete(userId)
-    track('download_finished', { kind: 'sync', source, videos: downloaded, status: finishStatus })
+    track('download_finished', { kind: 'sync', source, videos: downloaded, status })
   }
-
-  return { status: finishStatus, downloaded, skipped, error: failureMessage }
-}
-
-async function syncKuaishouUser(
-  user: NonNullable<ReturnType<typeof getUserById>>,
-  source: SyncSource
-): Promise<SyncResult> {
-  const userId = user.id
-  runningSyncs.set(userId, { abort: false })
-  updateUserSyncStatus(userId, 'syncing')
-  const globalMax = Math.max(0, parseInt(getSetting('max_download_count') || '0') || 0)
-  const limit = user.max_download_count > 0 ? user.max_download_count : globalMax
-  let downloaded = 0
-  let skipped = 0
-  let finishStatus: SyncResult['status'] = 'failed'
-  let failureMessage: string | undefined
-  try {
-    const result = await downloadKuaishouCreator(user, {
-      limit,
-      concurrency: readKuaishouConcurrency(),
-      isAborted: () => runningSyncs.get(userId)?.abort === true,
-      source: 'sync',
-      onProgress: (event) =>
-        sendProgress({
-          userId,
-          status: 'syncing',
-          nickname: user.nickname,
-          currentVideo: event.current,
-          totalVideos: event.total,
-          downloadedCount: event.downloaded,
-          skippedCount: event.skipped,
-          message: event.message
-        })
-    })
-    downloaded = result.downloaded
-    skipped = result.skipped
-    if (result.aborted) {
-      finishStatus = 'cancelled'
-      updateUserSyncStatus(userId, 'idle')
-      sendProgress({
-        userId,
-        status: 'stopped',
-        nickname: user.nickname,
-        currentVideo: downloaded,
-        totalVideos: downloaded + skipped,
-        downloadedCount: downloaded,
-        skippedCount: skipped,
-        message: '同步已取消'
-      })
-    } else {
-      finishStatus = 'completed'
-      updateUserSyncStatus(userId, 'idle', Math.floor(Date.now() / 1000))
-      const skipMsg = skipped > 0 ? `，跳过 ${skipped} 个已下载` : ''
-      const noticeMsg = result.notice ? `。${result.notice}` : ''
-      sendProgress({
-        userId,
-        status: 'completed',
-        nickname: user.nickname,
-        currentVideo: downloaded,
-        totalVideos: downloaded,
-        downloadedCount: downloaded,
-        skippedCount: skipped,
-        message: `${user.nickname} 同步完成，新下载 ${downloaded} 个${skipMsg}${noticeMsg}`
-      })
-    }
-  } catch (error) {
-    finishStatus = 'failed'
-    failureMessage = (error as Error).message
-    console.error(`[Syncer] Error syncing kuaishou user ${user.nickname}:`, error)
-    updateUserSyncStatus(userId, 'error')
-    sendProgress({
-      userId,
-      status: 'failed',
-      nickname: user.nickname,
-      currentVideo: downloaded,
-      totalVideos: 0,
-      downloadedCount: downloaded,
-      skippedCount: skipped,
-      message: `同步失败: ${failureMessage}`
-    })
-  } finally {
-    runningSyncs.delete(userId)
-    track('download_finished', { kind: 'sync', source, videos: downloaded, status: finishStatus })
-  }
-  return { status: finishStatus, downloaded, skipped, error: failureMessage }
+  const ok = status === 'completed'
+  const cancelled = status === 'cancelled'
+  updateUserSyncStatus(
+    userId,
+    status === 'failed' ? 'error' : 'idle',
+    ok ? Math.floor(Date.now() / 1000) : undefined,
+    { fetched, downloaded, outcome: status }
+  )
+  const message = ok
+    ? `${nickname} 同步完成，新下载 ${downloaded} 个，跳过 ${skipped} 个${lockedNote(locked)}`
+    : cancelled
+      ? '同步已取消'
+      : `同步失败: ${error}`
+  logUserSync({
+    ...context,
+    level: ok ? 'success' : cancelled ? 'warn' : 'error',
+    stage: ok ? 'sync-done' : `sync-${status}`,
+    message,
+    counts: { fetched, success: downloaded, skipped: skipped + locked }
+  })
+  sendProgress({
+    userId,
+    nickname,
+    status: cancelled ? 'stopped' : ok ? 'completed' : 'failed',
+    currentVideo: downloaded,
+    totalVideos: fetched - skipped,
+    downloadedCount: downloaded,
+    skippedCount: skipped,
+    fetchedCount: fetched,
+    message
+  })
+  return { status, downloaded, skipped, error }
 }
 
 export function stopUserSync(userId: number): void {

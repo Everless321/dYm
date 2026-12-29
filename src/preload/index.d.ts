@@ -106,6 +106,9 @@ declare global {
     auto_sync: number
     sync_cron: string
     last_sync_at: number | null
+    last_sync_fetched: number
+    last_sync_downloaded: number
+    last_sync_result: 'completed' | 'failed' | 'cancelled' | ''
     sync_status: 'idle' | 'syncing' | 'error'
     live_record: number
     live_check_cron: string
@@ -244,8 +247,48 @@ declare global {
     onProgress: (callback: (progress: DownloadProgress) => void) => () => void
   }
 
+  type SyncLogScope = 'task' | 'user' | 'system'
+  type SyncLogLevel = 'info' | 'success' | 'warn' | 'error'
+  type SyncLogSource = 'manual' | 'schedule' | 'batch' | 'sync'
+
+  interface SyncLogCounts {
+    success?: number
+    failed?: number
+    skipped?: number
+    fetched?: number
+    total?: number
+  }
+
+  interface SyncLogEntry {
+    id: string
+    timestamp: number
+    scope: SyncLogScope
+    level: SyncLogLevel
+    stage: string
+    message: string
+    taskId?: number
+    taskName?: string
+    userId?: number
+    userNickname?: string
+    source?: SyncLogSource
+    counts?: SyncLogCounts
+  }
+
+  interface SyncLogFilter {
+    scope?: SyncLogScope
+    taskId?: number
+    userId?: number
+    limit?: number
+  }
+
+  interface SyncLogAPI {
+    getRecent: (filter?: SyncLogFilter) => Promise<SyncLogEntry[]>
+    onLog: (callback: (entry: SyncLogEntry) => void) => () => void
+  }
+
   interface SyncProgress {
     userId: number
+    fetchedCount: number
     status: 'syncing' | 'completed' | 'failed' | 'stopped'
     nickname: string
     currentVideo: number
@@ -255,8 +298,30 @@ declare global {
     message: string
   }
 
+  interface BatchSyncStartResult {
+    started: boolean
+    total: number
+    skippedRunning: number
+    reason?: string
+  }
+
+  interface BatchSyncProgress {
+    status: 'running' | 'completed'
+    total: number
+    processed: number
+    succeeded: number
+    failed: number
+    skipped: number
+    currentUserId: number | null
+    currentNickname: string
+    startedAt: number
+  }
+
   interface SyncAPI {
     start: (userId: number) => Promise<void>
+    startBatch: (userIds: number[]) => Promise<BatchSyncStartResult>
+    getBatchState: () => Promise<BatchSyncProgress | null>
+    onBatchProgress: (callback: (progress: BatchSyncProgress) => void) => () => void
     stop: (userId: number) => Promise<void>
     isRunning: (userId: number) => Promise<boolean>
     getAnySyncing: () => Promise<number | null>
@@ -883,6 +948,7 @@ declare global {
     download: DownloadAPI
     sync: SyncAPI
     scheduler: SchedulerAPI
+    syncLog: SyncLogAPI
     collect: CollectAPI
     live: LiveAPI
     post: PostAPI

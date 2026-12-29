@@ -10,6 +10,7 @@ import {
   type CreateTaskInput
 } from '../database'
 import { startDownloadTask, stopDownloadTask, isTaskRunning } from '../services/download/downloader'
+import { getSyncLogs, type SyncLogFilter } from '../services/sync-log'
 import {
   startUserSync,
   stopUserSync,
@@ -68,6 +69,9 @@ export function registerTaskIpc(): void {
   })
   ipcMain.handle('download:stop', (_event, taskId: number) => stopDownloadTask(taskId))
   ipcMain.handle('download:isRunning', (_event, taskId: number) => isTaskRunning(taskId))
+
+  // 同步日志：任务下载与作者同步共用，重启后仍可查最近记录
+  ipcMain.handle('syncLog:getRecent', (_event, filter?: SyncLogFilter) => getSyncLogs(filter ?? {}))
 
   // Sync IPC handlers
   ipcMain.handle('sync:start', (_event, userId: number) =>

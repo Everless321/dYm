@@ -31,6 +31,10 @@ export interface KuaishouDownloadHooks {
     downloaded: number
     skipped: number
     message: string
+    /** 本次已从平台获取 / 列举的作品数（含已下载而跳过的） */
+    fetched?: number
+    /** 当前阶段：fetch = 翻页列举投稿，download = 下载作品 */
+    phase?: 'fetch' | 'download'
   }) => void
 }
 
@@ -70,6 +74,8 @@ export async function downloadKuaishouCreator(
     total: 0,
     downloaded: 0,
     skipped: 0,
+    fetched: 0,
+    phase: 'fetch',
     message: `正在获取 ${user.nickname} 的投稿...`
   })
   const limit = hooks.limit > 0 ? hooks.limit : 0
@@ -94,6 +100,8 @@ export async function downloadKuaishouCreator(
           total: 0,
           downloaded: 0,
           skipped,
+          fetched: skipped + pending.length,
+          phase: 'fetch',
           message: `快手限流，已看过 ${examined} 个投稿，约 ${Math.ceil(kuaishouCooldownLeft() / 60_000)} 分钟后接着翻`
         })
         await waitKuaishouCooldown(hooks.isAborted)
@@ -114,6 +122,15 @@ export async function downloadKuaishouCreator(
       }
       pending.push(work)
     }
+    hooks.onProgress?.({
+      current: 0,
+      total: 0,
+      downloaded: 0,
+      skipped,
+      fetched: skipped + pending.length,
+      phase: 'fetch',
+      message: `已获取 ${skipped + pending.length} 个投稿...`
+    })
     if (enough() || page.finished || page.works.length === 0) break
     pcursor = page.pcursor
   }
@@ -128,6 +145,8 @@ export async function downloadKuaishouCreator(
     total,
     downloaded,
     skipped,
+    fetched: skipped + total,
+    phase: 'download',
     message: total === 0 ? `${user.nickname} 没有新的投稿` : `准备下载 ${total} 个投稿`
   })
   await runWithConcurrency(
@@ -143,6 +162,8 @@ export async function downloadKuaishouCreator(
           total,
           downloaded,
           skipped,
+          fetched: skipped + total,
+          phase: 'download',
           message: `已完成 ${finished}/${total}`
         })
       }

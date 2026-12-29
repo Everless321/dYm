@@ -1,4 +1,5 @@
 import { ipcMain } from 'electron'
+import { getBatchState, startBatch } from '../services/download/batch-sync'
 import { join } from 'path'
 import { existsSync } from 'fs'
 import { rm } from 'fs/promises'
@@ -27,6 +28,9 @@ export function registerUserIpc(): void {
   ipcMain.handle('douyin:parseUrl', (_event, url: string) => parseDouyinUrl(url))
   ipcMain.handle('douyin:getRiskStatus', () => getDouyinRiskStatus())
   ipcMain.handle('douyin:clearRiskStatus', () => clearDouyinRisk())
+
+  ipcMain.handle('sync:startBatch', (_event, ids: unknown) => startBatch(ids))
+  ipcMain.handle('sync:getBatchState', () => getBatchState())
 
   // User IPC handlers
   ipcMain.handle('user:getAll', () => getAllUsers())

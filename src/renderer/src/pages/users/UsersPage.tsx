@@ -109,6 +109,55 @@ function blankCreatorForm(): CreatorFormState {
   }
 }
 
+const syncDate = new Intl.DateTimeFormat('sv-SE', {
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+  hour: '2-digit',
+  minute: '2-digit',
+  hour12: false
+})
+
+function SyncColumns({
+  user,
+  running,
+  progress
+}: {
+  user: DbUser
+  running: boolean
+  progress?: SyncProgress
+}): React.JSX.Element {
+  const result = running ? '' : user.last_sync_result
+  const label = running
+    ? '同步中'
+    : result === 'failed'
+      ? '失败'
+      : result === 'cancelled'
+        ? '已取消'
+        : '已完成'
+  const color = running ? 'text-[#0A84FF]' : result === 'failed' ? 'text-red-600' : 'text-[#6E6E73]'
+  return (
+    <>
+      <div className="w-32 text-center text-xs text-[#6E6E73] tabular-nums">
+        {user.last_sync_at ? syncDate.format(user.last_sync_at * 1000) : '从未同步'}
+      </div>
+      <div className={`w-40 text-center text-xs tabular-nums ${color}`}>
+        {running || result ? (
+          <>
+            <div>{label}</div>
+            <div className="mt-1">
+              已获取 {running ? (progress?.fetchedCount ?? 0) : user.last_sync_fetched} · 新增{' '}
+              {running ? (progress?.downloadedCount ?? 0) : user.last_sync_downloaded}
+            </div>
+          </>
+        ) : (
+          '—'
+        )}
+      </div>
+    </>
+  )
+}
+
 export default function UsersPage() {
   const [searchParams, setSearchParams] = useSearchParams()
   const draftLink = searchParams.get('draft') || ''
@@ -285,6 +334,50 @@ export default function UsersPage() {
     downloadStatusFilter,
     platformFilter
   ])
+
+  const [batchState, setBatchState] = useState<BatchSyncProgress | null>(null)
+  const [requestingBatch, setRequestingBatch] = useState(false)
+  const batchBusy = requestingBatch || batchState?.status === 'running'
+  const hasFilter =
+    !!searchTerm.trim() ||
+    [showInHomeFilter, autoSyncFilter, platformFilter, downloadStatusFilter].some(
+      (value) => value !== 'all'
+    )
+
+  useEffect(() => {
+    let current = true
+    let received = false
+    const off = window.api.sync.onBatchProgress((state) => {
+      received = true
+      setBatchState(state)
+      if (state.status === 'completed') void loadUsers()
+    })
+    void window.api.sync
+      .getBatchState()
+      .then((state) => {
+        if (current && !received) setBatchState(state)
+      })
+      .catch(() => {
+        if (current) toast.error('未能读取批量同步进度')
+      })
+    return () => {
+      current = false
+      off()
+    }
+  }, [])
+
+  const syncMatching = async (): Promise<void> => {
+    if (batchBusy || !filteredUsers.length) return
+    setRequestingBatch(true)
+    try {
+      const result = await window.api.sync.startBatch(filteredUsers.map((user) => user.id))
+      if (!result.started) toast.info(result.reason || '批量同步未启动')
+    } catch (error) {
+      toast.error(`批量同步未启动：${(error as Error).message}`)
+    } finally {
+      setRequestingBatch(false)
+    }
+  }
 
   const totalPages = Math.ceil(filteredUsers.length / pageSize)
   // 删除用户后列表变短，当前页可能越界
@@ -636,6 +729,7 @@ export default function UsersPage() {
         next.delete(user.id)
         return next
       })
+      void loadUsers()
       toast.error(error instanceof Error ? error.message : '同步失败')
     }
   }
@@ -679,13 +773,29 @@ export default function UsersPage() {
       <PageHeader
         title="创作者"
         actions={
-          <Button
-            onClick={() => setOpen(true)}
-            className="bg-[#0A84FF] hover:bg-[#0A84FF]/90 text-white"
-          >
-            <Plus className="h-4 w-4 mr-2" />
-            添加创作者
-          </Button>
+          <div className="flex items-center gap-2">
+            <Button
+              variant="outline"
+              disabled={batchBusy || !filteredUsers.length}
+              onClick={syncMatching}
+            >
+              {batchBusy ? (
+                <Loader2 className="mr-2 size-4 animate-spin" />
+              ) : (
+                <RefreshCw className="mr-2 size-4" />
+              )}
+              {batchBusy
+                ? '正在同步'
+                : `${hasFilter ? '同步筛选结果' : '同步全部'}（${filteredUsers.length}）`}
+            </Button>
+            <Button
+              onClick={() => setOpen(true)}
+              className="bg-[#0A84FF] hover:bg-[#0A84FF]/90 text-white"
+            >
+              <Plus className="h-4 w-4 mr-2" />
+              添加创作者
+            </Button>
+          </div>
         }
       />
 
@@ -815,190 +925,213 @@ export default function UsersPage() {
               </div>
             </div>
 
-            {/* Table Header */}
-            <div className="h-12 flex items-center px-5 bg-[#F5F5F7] text-[12px] font-semibold text-[#6E6E73] uppercase tracking-wide">
-              <div className="w-10">
-                <Checkbox
-                  checked={
-                    paginatedUsers.length > 0 && paginatedUsers.every((u) => selectedIds.has(u.id))
-                  }
-                  onCheckedChange={handleSelectAll}
-                />
+            {batchState && (
+              <div
+                role="status"
+                className="border-b border-[#E5E5E7] bg-[#F5F9FF] px-5 py-2 text-xs text-[#34537A] tabular-nums"
+              >
+                {batchState.status === 'running'
+                  ? `正在同步 ${Math.min(batchState.processed + 1, batchState.total)}/${batchState.total} ${batchState.currentNickname}`
+                  : `批量同步结束 ${batchState.processed}/${batchState.total}`}{' '}
+                · 成功 {batchState.succeeded} · 失败 {batchState.failed} · 跳过 {batchState.skipped}
               </div>
-              <div className="flex-1">用户</div>
-              <div className="w-28 text-center">粉丝</div>
-              <div className="w-32 text-center">下载进度</div>
-              <div className="w-16 text-center">限制</div>
-              <div className="w-24 text-center">同步</div>
-              <div className="w-20 text-center">首页</div>
-              <div className="w-44 text-right">操作</div>
-            </div>
-
-            {/* Table Body */}
-            {paginatedUsers.length === 0 ? (
-              <div className="py-20 flex flex-col items-center justify-center text-[#6E6E73]">
-                <div className="h-16 w-16 rounded-full bg-[#F2F2F4] flex items-center justify-center mb-4">
-                  <User className="h-8 w-8 text-[#A1A1A6]" />
-                </div>
-                <p className="text-base font-medium">暂无用户</p>
-                <p className="text-sm mt-1 text-[#A1A1A6]">点击上方添加创作者按钮开始</p>
-              </div>
-            ) : (
-              paginatedUsers.map((user) => (
-                <div
-                  key={user.id}
-                  onClick={() => setDetailUser(user)}
-                  className={`h-[72px] flex items-center px-5 border-b border-[#E5E5E7] hover:bg-[#F2F2F4]/50 transition-colors group cursor-pointer ${
-                    detailUser?.id === user.id ? 'bg-[#E8F0FE]/40' : ''
-                  }`}
-                >
-                  {/* 行内控件自己处理点击，不冒泡到整行，否则会顺带打开详情 */}
-                  <div className="w-10" onClick={(e) => e.stopPropagation()}>
-                    <Checkbox
-                      checked={selectedIds.has(user.id)}
-                      onCheckedChange={() => handleToggleSelect(user.id)}
-                    />
-                  </div>
-                  <div className="flex-1 flex items-center gap-3">
-                    <Avatar className="h-10 w-10">
-                      <AvatarImage src={getAvatarUrl(user)} className="object-cover" />
-                      <AvatarFallback className="bg-[#E8F0FE] text-[#0A84FF]">
-                        {user.nickname?.charAt(0).toUpperCase() || 'U'}
-                      </AvatarFallback>
-                    </Avatar>
-                    <div className="min-w-0">
-                      <p className="font-medium text-[#1D1D1F] truncate">
-                        {user.nickname}
-                        <span className="ml-2 align-middle text-[10px] font-medium text-[#6E6E73]">
-                          {CREATOR_PLATFORM_LABEL[normalizeCreatorPlatform(user.platform)]}
-                        </span>
-                      </p>
-                      <p className="text-xs text-[#A1A1A6] truncate">
-                        @{user.unique_id || user.short_id || '-'}
-                      </p>
-                    </div>
-                  </div>
-                  <div className="w-28 text-center">
-                    <Badge
-                      variant="outline"
-                      className="font-medium border-[#E5E5E7] text-[#6E6E73]"
-                    >
-                      {formatCompactNumber(user.follower_count)}
-                    </Badge>
-                  </div>
-                  <div className="w-32 flex flex-col items-center gap-1">
-                    <span className="text-sm font-medium text-[#1D1D1F]">
-                      {user.downloaded_count} / {user.aweme_count}
-                    </span>
-                    <div className="w-20 h-1.5 bg-[#E5E5E7] rounded-full overflow-hidden">
-                      <div
-                        className="h-full bg-[#0A84FF] rounded-full transition-all"
-                        style={{
-                          width: `${user.aweme_count > 0 ? (user.downloaded_count / user.aweme_count) * 100 : 0}%`
-                        }}
-                      />
-                    </div>
-                  </div>
-                  <div className="w-16 text-center">
-                    <span className="text-sm text-[#6E6E73]">
-                      {user.max_download_count > 0 ? user.max_download_count : '-'}
-                    </span>
-                  </div>
-                  <div className="w-24 flex flex-col items-center gap-1">
-                    {syncingUserIds.has(user.id) && syncProgressMap.get(user.id) ? (
-                      <span className="text-xs text-[#0A84FF]">
-                        {syncProgressMap.get(user.id)!.downloadedCount}/
-                        {syncProgressMap.get(user.id)!.totalVideos || '?'}
-                      </span>
-                    ) : user.auto_sync ? (
-                      <Badge variant="outline" className="text-xs border-green-500 text-green-600">
-                        <Clock className="h-3 w-3 mr-1" />
-                        自动
-                      </Badge>
-                    ) : (
-                      <span className="text-xs text-[#A1A1A6]">手动</span>
-                    )}
-                  </div>
-                  <div className="w-20 flex justify-center" onClick={(e) => e.stopPropagation()}>
-                    <Switch
-                      checked={!!user.show_in_home}
-                      onCheckedChange={() => handleToggleShowInHome(user)}
-                    />
-                  </div>
-                  <div
-                    className="w-44 flex justify-end gap-1 opacity-60 group-hover:opacity-100 transition-opacity"
-                    onClick={(e) => e.stopPropagation()}
-                  >
-                    {syncingUserIds.has(user.id) ? (
-                      <Button
-                        variant="ghost"
-                        size="icon"
-                        className="h-8 w-8 text-[#0A84FF] hover:text-[#0A84FF]"
-                        onClick={() => handleStopSync(user.id)}
-                        title="停止同步"
-                      >
-                        <Square className="h-4 w-4" />
-                      </Button>
-                    ) : (
-                      <Button
-                        variant="ghost"
-                        size="icon"
-                        className="h-8 w-8 text-[#6E6E73] hover:text-green-600"
-                        onClick={() => handleStartSync(user)}
-                        title="开始同步"
-                      >
-                        <Play className="h-4 w-4" />
-                      </Button>
-                    )}
-                    <Button
-                      variant="ghost"
-                      size="icon"
-                      className="h-8 w-8 text-[#6E6E73] hover:text-[#0A84FF]"
-                      onClick={() =>
-                        window.api.system.openInAppBrowser(user.homepage_url, user.nickname)
-                      }
-                      title="打开主页"
-                    >
-                      <ExternalLink className="h-4 w-4" />
-                    </Button>
-                    <Button
-                      variant="ghost"
-                      size="icon"
-                      className="h-8 w-8 text-[#6E6E73] hover:text-[#1D1D1F]"
-                      onClick={() => handleOpenEdit(user)}
-                      title="编辑"
-                    >
-                      <Pencil className="h-4 w-4" />
-                    </Button>
-                    <Button
-                      variant="ghost"
-                      size="icon"
-                      className="h-8 w-8 text-[#6E6E73] hover:text-[#1D1D1F]"
-                      onClick={() => handleRefresh(user)}
-                      disabled={refreshingId === user.id}
-                      title="刷新信息"
-                    >
-                      <RefreshCw
-                        className={`h-4 w-4 ${refreshingId === user.id ? 'animate-spin' : ''}`}
-                      />
-                    </Button>
-                    <Button
-                      variant="ghost"
-                      size="icon"
-                      className="h-8 w-8 text-[#6E6E73] hover:text-red-500"
-                      onClick={() => {
-                        setDeleteConfirm({ id: user.id, nickname: user.nickname })
-                        setDeleteFiles(false)
-                      }}
-                      title="删除用户"
-                    >
-                      <Trash2 className="h-4 w-4" />
-                    </Button>
-                  </div>
-                </div>
-              ))
             )}
+            <div className="overflow-x-auto">
+              <div className="min-w-[1140px]">
+                {/* Table Header */}
+                <div className="h-12 flex items-center px-5 bg-[#F5F5F7] text-[12px] font-semibold text-[#6E6E73] uppercase tracking-wide">
+                  <div className="w-10">
+                    <Checkbox
+                      checked={
+                        paginatedUsers.length > 0 &&
+                        paginatedUsers.every((u) => selectedIds.has(u.id))
+                      }
+                      onCheckedChange={handleSelectAll}
+                    />
+                  </div>
+                  <div className="flex-1">用户</div>
+                  <div className="w-28 text-center">粉丝</div>
+                  <div className="w-32 text-center">下载进度</div>
+                  <div className="w-16 text-center">限制</div>
+                  <div className="w-32 text-center">最近同步时间</div>
+                  <div className="w-40 text-center">本次同步</div>
+                  <div className="w-24 text-center">同步</div>
+                  <div className="w-20 text-center">首页</div>
+                  <div className="w-44 text-right">操作</div>
+                </div>
 
+                {/* Table Body */}
+                {paginatedUsers.length === 0 ? (
+                  <div className="py-20 flex flex-col items-center justify-center text-[#6E6E73]">
+                    <div className="h-16 w-16 rounded-full bg-[#F2F2F4] flex items-center justify-center mb-4">
+                      <User className="h-8 w-8 text-[#A1A1A6]" />
+                    </div>
+                    <p className="text-base font-medium">暂无用户</p>
+                    <p className="text-sm mt-1 text-[#A1A1A6]">点击上方添加创作者按钮开始</p>
+                  </div>
+                ) : (
+                  paginatedUsers.map((user) => (
+                    <div
+                      key={user.id}
+                      onClick={() => setDetailUser(user)}
+                      className={`h-[72px] flex items-center px-5 border-b border-[#E5E5E7] hover:bg-[#F2F2F4]/50 transition-colors group cursor-pointer ${
+                        detailUser?.id === user.id ? 'bg-[#E8F0FE]/40' : ''
+                      }`}
+                    >
+                      {/* 行内控件自己处理点击，不冒泡到整行，否则会顺带打开详情 */}
+                      <div className="w-10" onClick={(e) => e.stopPropagation()}>
+                        <Checkbox
+                          checked={selectedIds.has(user.id)}
+                          onCheckedChange={() => handleToggleSelect(user.id)}
+                        />
+                      </div>
+                      <div className="min-w-0 flex-1 flex items-center gap-3">
+                        <Avatar className="h-10 w-10">
+                          <AvatarImage src={getAvatarUrl(user)} className="object-cover" />
+                          <AvatarFallback className="bg-[#E8F0FE] text-[#0A84FF]">
+                            {user.nickname?.charAt(0).toUpperCase() || 'U'}
+                          </AvatarFallback>
+                        </Avatar>
+                        <div className="min-w-0">
+                          <p className="font-medium text-[#1D1D1F] truncate">
+                            {user.nickname}
+                            <span className="ml-2 align-middle text-[10px] font-medium text-[#6E6E73]">
+                              {CREATOR_PLATFORM_LABEL[normalizeCreatorPlatform(user.platform)]}
+                            </span>
+                          </p>
+                          <p className="text-xs text-[#A1A1A6] truncate">
+                            @{user.unique_id || user.short_id || '-'}
+                          </p>
+                        </div>
+                      </div>
+                      <div className="w-28 text-center">
+                        <Badge
+                          variant="outline"
+                          className="font-medium border-[#E5E5E7] text-[#6E6E73]"
+                        >
+                          {formatCompactNumber(user.follower_count)}
+                        </Badge>
+                      </div>
+                      <div className="w-32 flex flex-col items-center gap-1">
+                        <span className="text-sm font-medium text-[#1D1D1F]">
+                          {user.downloaded_count} / {user.aweme_count}
+                        </span>
+                        <div className="w-20 h-1.5 bg-[#E5E5E7] rounded-full overflow-hidden">
+                          <div
+                            className="h-full bg-[#0A84FF] rounded-full transition-all"
+                            style={{
+                              width: `${user.aweme_count > 0 ? (user.downloaded_count / user.aweme_count) * 100 : 0}%`
+                            }}
+                          />
+                        </div>
+                      </div>
+                      <div className="w-16 text-center">
+                        <span className="text-sm text-[#6E6E73]">
+                          {user.max_download_count > 0 ? user.max_download_count : '-'}
+                        </span>
+                      </div>
+                      <SyncColumns
+                        user={user}
+                        running={syncingUserIds.has(user.id)}
+                        progress={syncProgressMap.get(user.id)}
+                      />
+                      <div className="w-24 flex flex-col items-center gap-1">
+                        {user.auto_sync ? (
+                          <Badge
+                            variant="outline"
+                            className="text-xs border-green-500 text-green-600"
+                          >
+                            <Clock className="h-3 w-3 mr-1" />
+                            自动
+                          </Badge>
+                        ) : (
+                          <span className="text-xs text-[#A1A1A6]">手动</span>
+                        )}
+                      </div>
+                      <div
+                        className="w-20 flex justify-center"
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        <Switch
+                          checked={!!user.show_in_home}
+                          onCheckedChange={() => handleToggleShowInHome(user)}
+                        />
+                      </div>
+                      <div
+                        className="w-44 flex justify-end gap-1 opacity-60 group-hover:opacity-100 transition-opacity"
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        {syncingUserIds.has(user.id) ? (
+                          <Button
+                            variant="ghost"
+                            size="icon"
+                            className="h-8 w-8 text-[#0A84FF] hover:text-[#0A84FF]"
+                            onClick={() => handleStopSync(user.id)}
+                            title="停止同步"
+                          >
+                            <Square className="h-4 w-4" />
+                          </Button>
+                        ) : (
+                          <Button
+                            variant="ghost"
+                            size="icon"
+                            className="h-8 w-8 text-[#6E6E73] hover:text-green-600"
+                            onClick={() => handleStartSync(user)}
+                            title="开始同步"
+                          >
+                            <Play className="h-4 w-4" />
+                          </Button>
+                        )}
+                        <Button
+                          variant="ghost"
+                          size="icon"
+                          className="h-8 w-8 text-[#6E6E73] hover:text-[#0A84FF]"
+                          onClick={() =>
+                            window.api.system.openInAppBrowser(user.homepage_url, user.nickname)
+                          }
+                          title="打开主页"
+                        >
+                          <ExternalLink className="h-4 w-4" />
+                        </Button>
+                        <Button
+                          variant="ghost"
+                          size="icon"
+                          className="h-8 w-8 text-[#6E6E73] hover:text-[#1D1D1F]"
+                          onClick={() => handleOpenEdit(user)}
+                          title="编辑"
+                        >
+                          <Pencil className="h-4 w-4" />
+                        </Button>
+                        <Button
+                          variant="ghost"
+                          size="icon"
+                          className="h-8 w-8 text-[#6E6E73] hover:text-[#1D1D1F]"
+                          onClick={() => handleRefresh(user)}
+                          disabled={refreshingId === user.id}
+                          title="刷新信息"
+                        >
+                          <RefreshCw
+                            className={`h-4 w-4 ${refreshingId === user.id ? 'animate-spin' : ''}`}
+                          />
+                        </Button>
+                        <Button
+                          variant="ghost"
+                          size="icon"
+                          className="h-8 w-8 text-[#6E6E73] hover:text-red-500"
+                          onClick={() => {
+                            setDeleteConfirm({ id: user.id, nickname: user.nickname })
+                            setDeleteFiles(false)
+                          }}
+                          title="删除用户"
+                        >
+                          <Trash2 className="h-4 w-4" />
+                        </Button>
+                      </div>
+                    </div>
+                  ))
+                )}
+              </div>
+            </div>
             {/* Pagination */}
             {filteredUsers.length > 0 && (
               <div className="h-14 flex items-center justify-between px-5 border-t border-[#E5E5E7]">

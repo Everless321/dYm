@@ -27,6 +27,7 @@ import { downloadFromPool, lookupPool, sharePostList } from '../pool/share'
 import { runWithConcurrency } from '../../utils/concurrency'
 import { emitPanelProgress } from '../panel/progress'
 import { isBackfillLimitMode } from './limit-mode'
+import { emitSyncLog, type SyncLogSource } from '../sync-log'
 import { normalizeCreatorPlatform } from '../../../shared/platforms'
 import { bilibiliCookie } from '../bilibili/client'
 import { downloadBilibiliCreator } from '../bilibili/download'
@@ -63,6 +64,13 @@ export interface DownloadProgress {
   downloadedPosts: number
 }
 
+/** 单个用户本轮的真实计数：成功 / 跳过（已下载、只能试看）/ 失败 */
+interface UserDownloadOutcome {
+  downloaded: number
+  skipped: number
+  failed: number
+}
+
 const runningTasks: Map<number, { abort: boolean }> = new Map()
 
 function sendProgress(progress: DownloadProgress): void {
@@ -87,12 +95,46 @@ export async function startDownloadTask(
   options: { source?: DownloadSource } = {}
 ): Promise<DownloadTaskResult> {
   const source: DownloadSource = options.source ?? 'manual'
+  const logSource: SyncLogSource = source === 'schedule' ? 'schedule' : 'manual'
+  // 前置校验失败也要留下持久化反馈；日志写入失败不影响主流程
+  const logPrecheckFailure = (
+    taskName: string | undefined,
+    level: 'warn' | 'error',
+    stage: string,
+    message: string
+  ): void => {
+    try {
+      emitSyncLog({
+        scope: 'task',
+        level,
+        stage,
+        source: logSource,
+        taskId,
+        taskName,
+        message
+      })
+    } catch (error) {
+      console.error('[SyncLog] 记录前置校验失败日志出错:', (error as Error).message)
+    }
+  }
   const task = getTaskById(taskId)
   if (!task) {
+    logPrecheckFailure(
+      undefined,
+      'error',
+      'task-precheck-failed',
+      `任务 #${taskId} 不存在（可能已被删除）`
+    )
     throw new Error('任务不存在')
   }
 
   if (runningTasks.has(taskId)) {
+    logPrecheckFailure(
+      task.name,
+      'warn',
+      'task-skipped',
+      `任务正在执行中，忽略重复执行（来源：${logSource}）`
+    )
     throw new Error('任务正在执行中')
   }
 
@@ -103,8 +145,24 @@ export async function startDownloadTask(
   const needsBilibili = task.users.some(
     (user) => normalizeCreatorPlatform(user.platform) === 'bilibili'
   )
-  if (needsDouyin && !cookie) throw new Error('请先配置抖音 Cookie')
-  if (needsBilibili && !bilibiliCookie()) throw new Error('请先配置哔哩哔哩 Cookie')
+  if (needsDouyin && !cookie) {
+    logPrecheckFailure(
+      task.name,
+      'error',
+      'task-precheck-failed',
+      '任务无法开始：请先配置抖音 Cookie'
+    )
+    throw new Error('请先配置抖音 Cookie')
+  }
+  if (needsBilibili && !bilibiliCookie()) {
+    logPrecheckFailure(
+      task.name,
+      'error',
+      'task-precheck-failed',
+      '任务无法开始：请先配置哔哩哔哩 Cookie'
+    )
+    throw new Error('请先配置哔哩哔哩 Cookie')
+  }
 
   const globalMaxDownloadCount = Math.max(0, parseInt(getSetting('max_download_count') || '0') || 0)
   // 负数 / 0 会让分批循环 i += batchSize 永不前进
@@ -113,21 +171,33 @@ export async function startDownloadTask(
     parseInt(getSetting('video_download_concurrency') || '3') || 3
   )
 
-  const downloadPath = getDownloadPath()
   const concurrency = Math.max(1, task.concurrency || 3)
 
-  // 占位放在 try 里：之前 updateTask / getDownloadPath 抛错会让 runningTasks 里留下永远删不掉的条目
+  // 先占位再进入 try：updateTask / 日志写入 / 下载任一环节抛错都由 finally 释放，避免任务被锁死
   runningTasks.set(taskId, { abort: false })
-  updateTask(taskId, { status: 'running' })
 
   // 计算历史已下载数量（从用户的 downloaded_count 动态统计）
   const historicalDownloads = task.users.reduce((sum, u) => sum + (u.downloaded_count || 0), 0)
   let totalDownloaded = 0
+  let totalSkipped = 0
+  let totalFailedVideos = 0
   // completed | cancelled | failed — 任务真正跑过之后上报一次
   let finishStatus: 'completed' | 'cancelled' | 'failed' = 'failed'
   let failureMessage: string | undefined
 
   try {
+    updateTask(taskId, { status: 'running' })
+    emitSyncLog({
+      scope: 'task',
+      level: 'info',
+      stage: 'task-start',
+      source: logSource,
+      taskId,
+      taskName: task.name,
+      message: `开始执行任务「${task.name}」：${task.users.length} 个用户`,
+      counts: { total: task.users.length }
+    })
+    const downloadPath = getDownloadPath()
     sendProgress({
       taskId,
       status: 'running',
@@ -155,7 +225,8 @@ export async function startDownloadTask(
         cookie,
         maxDownloadCount,
         historicalDownloads,
-        videoDownloadConcurrency
+        videoDownloadConcurrency,
+        logSource
       )
     })
 
@@ -169,7 +240,9 @@ export async function startDownloadTask(
         failedUsers.push({ nickname, message: result.message })
         continue
       }
-      totalDownloaded += result
+      totalDownloaded += result.downloaded
+      totalSkipped += result.skipped
+      totalFailedVideos += result.failed
     }
 
     // 检查是否被中止
@@ -195,6 +268,16 @@ export async function startDownloadTask(
         message: '任务已取消',
         downloadedPosts: historicalDownloads + totalDownloaded
       })
+      emitSyncLog({
+        scope: 'task',
+        level: 'warn',
+        stage: 'task-cancelled',
+        source: logSource,
+        taskId,
+        taskName: task.name,
+        message: `任务已取消：成功 ${totalDownloaded} 个，失败 ${totalFailedVideos} 个，跳过 ${totalSkipped} 个`,
+        counts: { success: totalDownloaded, failed: totalFailedVideos, skipped: totalSkipped }
+      })
     } else {
       finishStatus = 'completed'
       if (failedUsers.length > 0) {
@@ -217,6 +300,20 @@ export async function startDownloadTask(
             : `下载完成，共 ${totalDownloaded} 个作品`,
         downloadedPosts: historicalDownloads + totalDownloaded
       })
+      const failedSummary =
+        failedUsers.length > 0
+          ? `，${failedUsers.length} 个用户失败（${failedUsers.map((item) => item.nickname).join('、')}）`
+          : ''
+      emitSyncLog({
+        scope: 'task',
+        level: failedUsers.length > 0 || totalFailedVideos > 0 ? 'warn' : 'success',
+        stage: 'task-done',
+        source: logSource,
+        taskId,
+        taskName: task.name,
+        message: `任务完成：成功 ${totalDownloaded} 个，失败 ${totalFailedVideos} 个，跳过 ${totalSkipped} 个${failedSummary}`,
+        counts: { success: totalDownloaded, failed: totalFailedVideos, skipped: totalSkipped }
+      })
     }
   } catch (error) {
     finishStatus = 'failed'
@@ -233,6 +330,16 @@ export async function startDownloadTask(
       totalVideos: 0,
       message: `下载失败: ${(error as Error).message}`,
       downloadedPosts: historicalDownloads + totalDownloaded
+    })
+    emitSyncLog({
+      scope: 'task',
+      level: 'error',
+      stage: 'task-failed',
+      source: logSource,
+      taskId,
+      taskName: task.name,
+      message: `任务失败: ${(error as Error).message}`,
+      counts: { success: totalDownloaded, failed: totalFailedVideos, skipped: totalSkipped }
     })
   } finally {
     runningTasks.delete(taskId)
@@ -256,18 +363,45 @@ async function downloadUserVideos(
   cookie: string,
   maxDownloadCount: number,
   historicalDownloads: number,
-  videoConcurrency: number
-): Promise<number> {
+  videoConcurrency: number,
+  source: SyncLogSource
+): Promise<UserDownloadOutcome> {
   const taskState = runningTasks.get(taskId)
-  if (taskState?.abort) return 0
+  if (taskState?.abort) return { downloaded: 0, skipped: 0, failed: 0 }
+
+  const logUser = (
+    level: 'info' | 'success' | 'warn' | 'error',
+    stage: string,
+    message: string,
+    counts?: UserDownloadOutcome
+  ): void => {
+    emitSyncLog({
+      scope: 'task',
+      level,
+      stage,
+      source,
+      taskId,
+      taskName: task.name,
+      userId: user.id,
+      userNickname: user.nickname,
+      message,
+      counts: counts
+        ? { success: counts.downloaded, failed: counts.failed, skipped: counts.skipped }
+        : undefined
+    })
+  }
+  const userOrder = `第 ${userIndex + 1}/${task.users.length} 个用户`
+  logUser('info', 'task-user-start', `开始处理用户 ${user.nickname}（${userOrder}）`)
 
   if (normalizeCreatorPlatform(user.platform) === 'kuaishou') {
+    let lastProgress = { current: 0, total: 0, downloaded: 0, skipped: 0 }
     const outcome = await downloadKuaishouCreator(user, {
       limit: maxDownloadCount,
       concurrency: videoConcurrency,
       isAborted: () => runningTasks.get(taskId)?.abort === true,
       source: 'task',
-      onProgress: (event) =>
+      onProgress: (event) => {
+        lastProgress = event
         sendProgress({
           taskId,
           status: 'running',
@@ -279,17 +413,33 @@ async function downloadUserVideos(
           message: event.message,
           downloadedPosts: historicalDownloads + event.downloaded
         })
+      }
     })
-    return outcome.downloaded
+    const failed = outcome.aborted ? 0 : Math.max(0, lastProgress.total - outcome.downloaded)
+    const counts: UserDownloadOutcome = {
+      downloaded: outcome.downloaded,
+      skipped: outcome.skipped,
+      failed
+    }
+    const notice = outcome.notice ? `，${outcome.notice}` : ''
+    logUser(
+      outcome.aborted ? 'warn' : failed > 0 ? 'warn' : 'success',
+      outcome.aborted ? 'task-user-cancelled' : 'task-user-done',
+      `用户 ${user.nickname} ${outcome.aborted ? '已取消' : '完成'}：成功 ${outcome.downloaded} 个，失败 ${failed} 个，跳过 ${outcome.skipped} 个${notice}`,
+      counts
+    )
+    return counts
   }
 
   if (normalizeCreatorPlatform(user.platform) === 'bilibili') {
+    let lastProgress = { current: 0, total: 0, downloaded: 0, skipped: 0 }
     const outcome = await downloadBilibiliCreator(user, {
       limit: maxDownloadCount,
       concurrency: videoConcurrency,
       isAborted: () => runningTasks.get(taskId)?.abort === true,
       source: 'task',
-      onProgress: (event) =>
+      onProgress: (event) => {
+        lastProgress = event
         sendProgress({
           taskId,
           status: 'running',
@@ -301,13 +451,30 @@ async function downloadUserVideos(
           message: event.message,
           downloadedPosts: historicalDownloads + event.downloaded
         })
+      }
     })
-    return outcome.downloaded
+    // 锁定（充电专属/付费试看）不算失败；未取消时 pending 总数 = 成功 + 锁定 + 失败
+    const failed = outcome.aborted
+      ? 0
+      : Math.max(0, lastProgress.total - outcome.downloaded - outcome.locked)
+    const counts: UserDownloadOutcome = {
+      downloaded: outcome.downloaded,
+      skipped: outcome.skipped + outcome.locked,
+      failed
+    }
+    logUser(
+      outcome.aborted ? 'warn' : failed > 0 ? 'warn' : 'success',
+      outcome.aborted ? 'task-user-cancelled' : 'task-user-done',
+      `用户 ${user.nickname} ${outcome.aborted ? '已取消' : '完成'}：成功 ${outcome.downloaded} 个，失败 ${failed} 个，跳过 ${outcome.skipped + outcome.locked} 个`,
+      counts
+    )
+    return counts
   }
 
   const userPath = join(basePath, user.sec_uid)
   let downloadedCount = 0
   let skippedCount = 0
+  let failedCount = 0
 
   sendProgress({
     taskId,
@@ -429,7 +596,13 @@ async function downloadUserVideos(
         message: `${user.nickname} 无新作品需要下载，跳过 ${skippedCount} 个已下载`,
         downloadedPosts: historicalDownloads
       })
-      return 0
+      logUser(
+        'info',
+        'task-user-done',
+        `用户 ${user.nickname} 无新作品，跳过 ${skippedCount} 个已下载`,
+        { downloaded: 0, skipped: skippedCount, failed: 0 }
+      )
+      return { downloaded: 0, skipped: skippedCount, failed: 0 }
     }
 
     // 并发下载视频
@@ -451,6 +624,11 @@ async function downloadUserVideos(
       message: `开始下载 ${totalToDownload} 个视频 (每批 ${batchSize} 个)...`,
       downloadedPosts: historicalDownloads
     })
+    logUser(
+      'info',
+      'task-download',
+      `用户 ${user.nickname} 开始下载 ${totalToDownload} 个视频（每批 ${batchSize} 个）`
+    )
 
     // 分批下载
     for (let i = 0; i < videosToDownload.length; i += batchSize) {
@@ -538,6 +716,9 @@ async function downloadUserVideos(
 
       // 统计成功数量
       downloadedCount += batchResults.filter(Boolean).length
+      if (!taskState?.abort) {
+        failedCount += batchResults.filter((item) => !item).length
+      }
 
       sendProgress({
         taskId,
@@ -550,6 +731,12 @@ async function downloadUserVideos(
         message: `已完成 ${downloadedCount}/${totalToDownload}`,
         downloadedPosts: historicalDownloads + downloadedCount
       })
+      logUser(
+        'info',
+        'task-download',
+        `用户 ${user.nickname} 已完成 ${downloadedCount}/${totalToDownload}（成功 ${downloadedCount}，失败 ${failedCount}）`,
+        { downloaded: downloadedCount, skipped: skippedCount, failed: failedCount }
+      )
 
       // 如果还有下一批，休息一下
       if (i + batchSize < videosToDownload.length && !taskState?.abort) {
@@ -580,6 +767,12 @@ async function downloadUserVideos(
       message: `${user.nickname} 完成，新下载 ${downloadedCount} 个${skipMsg}`,
       downloadedPosts: historicalDownloads + downloadedCount
     })
+    logUser(
+      failedCount > 0 ? 'warn' : 'success',
+      'task-user-done',
+      `用户 ${user.nickname} 完成：成功 ${downloadedCount} 个，失败 ${failedCount} 个，跳过 ${skippedCount} 个`,
+      { downloaded: downloadedCount, skipped: skippedCount, failed: failedCount }
+    )
   } catch (error) {
     console.error(`[Downloader] Error downloading user ${user.nickname}:`, error)
     sendProgress({
@@ -593,11 +786,17 @@ async function downloadUserVideos(
       message: `${user.nickname} 下载出错: ${(error as Error).message}`,
       downloadedPosts: historicalDownloads + downloadedCount
     })
+    logUser(
+      'error',
+      'task-user-failed',
+      `用户 ${user.nickname} 下载出错: ${(error as Error).message}`,
+      { downloaded: downloadedCount, skipped: skippedCount, failed: failedCount }
+    )
     // 抛给并发池，让任务层知道这个用户失败了；池不会因此中断其他用户
     throw error
   }
 
-  return downloadedCount
+  return { downloaded: downloadedCount, skipped: skippedCount, failed: failedCount }
 }
 
 export function stopDownloadTask(taskId: number): void {

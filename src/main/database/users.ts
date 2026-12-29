@@ -31,6 +31,12 @@ export interface DbUser {
   sync_cron: string
   last_sync_at: number | null
   sync_status: 'idle' | 'syncing' | 'error'
+  /** 最近一次同步已获取（列举）的作品数 */
+  last_sync_fetched: number
+  /** 最近一次同步新增成功下载的作品数 */
+  last_sync_downloaded: number
+  /** 最近一次同步结果；'' 表示还没同步过。failed 与 completed+0 新增含义不同 */
+  last_sync_result: UserSyncOutcome | ''
   // 直播录制相关字段
   live_record: number
   live_check_cron: string
@@ -42,6 +48,15 @@ export interface DbUser {
   platform_settings: string
   created_at: number
   updated_at: number
+}
+
+/** 一次同步的终态：完成 / 失败 / 用户取消 */
+export type UserSyncOutcome = 'completed' | 'failed' | 'cancelled'
+
+export interface UserSyncResultSnapshot {
+  fetched: number
+  downloaded: number
+  outcome: UserSyncOutcome
 }
 
 export interface CreateUserInput {
@@ -238,20 +253,27 @@ export function updateUserSettings(id: number, input: UpdateUserSettingsInput): 
 export function updateUserSyncStatus(
   id: number,
   status: 'idle' | 'syncing' | 'error',
-  lastSyncAt?: number
+  lastSyncAt?: number,
+  result?: UserSyncResultSnapshot
 ): void {
   const database = getDatabase()
+  const fields: string[] = ['sync_status = ?']
+  const values: unknown[] = [status]
   if (lastSyncAt !== undefined) {
-    database
-      .prepare(
-        "UPDATE users SET sync_status = ?, last_sync_at = ?, updated_at = strftime('%s', 'now') WHERE id = ?"
-      )
-      .run(status, lastSyncAt, id)
-  } else {
-    database
-      .prepare("UPDATE users SET sync_status = ?, updated_at = strftime('%s', 'now') WHERE id = ?")
-      .run(status, id)
+    fields.push('last_sync_at = ?')
+    values.push(lastSyncAt)
   }
+  if (result) {
+    fields.push('last_sync_fetched = ?', 'last_sync_downloaded = ?', 'last_sync_result = ?')
+    values.push(
+      Math.max(0, Math.floor(result.fetched)),
+      Math.max(0, Math.floor(result.downloaded)),
+      result.outcome
+    )
+  }
+  fields.push("updated_at = strftime('%s', 'now')")
+  values.push(id)
+  database.prepare(`UPDATE users SET ${fields.join(', ')} WHERE id = ?`).run(...values)
 }
 
 /**

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { useNavigate } from 'react-router-dom'
+import { useLocation, useNavigate } from 'react-router-dom'
 import {
   ArrowDownWideNarrow,
   ArrowUpNarrowWide,
@@ -35,6 +35,7 @@ import {
 } from '@/components/ui/context-menu'
 import { getInitialSort } from '@/lib/post-sort'
 import { getMergedTags, toMediaSrc } from '@/lib/utils'
+import { browseUrlForAuthor, readAuthorQuery } from './author-query'
 
 const pageSize = 50
 const sortOptions: { field: PostSortField; label: string }[] = [
@@ -46,6 +47,7 @@ const sortOptions: { field: PostSortField; label: string }[] = [
 
 export default function BrowsePrototype(): React.JSX.Element {
   const navigate = useNavigate()
+  const location = useLocation()
   const [posts, setPosts] = useState<DbPost[]>([])
   const [authors, setAuthors] = useState<PostAuthor[]>([])
   const [creatorRecords, setCreatorRecords] = useState<DbUser[]>([])
@@ -56,7 +58,9 @@ export default function BrowsePrototype(): React.JSX.Element {
   const [downloadOpen, setDownloadOpen] = useState(false)
   const [search, setSearch] = useState('')
   const [debouncedSearch, setDebouncedSearch] = useState('')
-  const [author, setAuthor] = useState('')
+  const [author, setAuthor] = useState<string>(() =>
+    readAuthorQuery(new URLSearchParams(location.search))
+  )
   const [authorOpen, setAuthorOpen] = useState(false)
   const [selectedTags, setSelectedTags] = useState<string[]>([])
   const [tagSearch, setTagSearch] = useState('')
@@ -70,9 +74,34 @@ export default function BrowsePrototype(): React.JSX.Element {
   const [loading, setLoading] = useState(true)
   const [loadingMore, setLoadingMore] = useState(false)
   const [hasMore, setHasMore] = useState(true)
+  const [reloadToken, setReloadToken] = useState(0)
   const gridRef = useRef<HTMLDivElement>(null)
   const seqRef = useRef(0)
   const authorWrapRef = useRef<HTMLDivElement>(null)
+  const internalNavigationRef = useRef(false)
+  const lastLocationRef = useRef(location)
+  const authorRef = useRef(author)
+  authorRef.current = author
+
+  // 作者切换 / 跳转 / 取消时的统一重置：清掉旧筛选、搜索、页码与已选作品，并强制重新拉第一页
+  const resetBrowseState = useCallback((nextAuthor: string): void => {
+    setAuthor(nextAuthor)
+    setAuthorOpen(false)
+    setSearch('')
+    setDebouncedSearch('')
+    setTagSearch('')
+    setSelectedTags([])
+    setLevels([0, 10])
+    setAnalyzedOnly(false)
+    setShowAllTags(false)
+    setPosts([])
+    setPage(1)
+    setTotal(0)
+    setHasMore(true)
+    setSelected(null)
+    setViewerOpen(false)
+    setReloadToken((value) => value + 1)
+  }, [])
 
   const filters = useMemo<PostFilters>(
     () => ({
@@ -152,7 +181,23 @@ export default function BrowsePrototype(): React.JSX.Element {
     setPage(1)
     setHasMore(true)
     void loadPosts(1)
-  }, [loadPosts, sort])
+  }, [loadPosts, sort, reloadToken])
+  // 作者详情「在视频浏览中查看全部」进入 /browse?author=<sec_uid>，以及切换作者 / 重复跳转：
+  // 按 URL 上的唯一身份精确筛选；每次跳转都清空旧筛选、搜索、页码并重新加载
+  useEffect(() => {
+    if (lastLocationRef.current === location) return
+    lastLocationRef.current = location
+    if (internalNavigationRef.current) {
+      internalNavigationRef.current = false
+      return
+    }
+    const urlAuthor = readAuthorQuery(new URLSearchParams(location.search))
+    if (urlAuthor) {
+      resetBrowseState(urlAuthor)
+      return
+    }
+    if (authorRef.current) resetBrowseState('')
+  }, [location, resetBrowseState])
   useEffect(() => {
     void Promise.all([
       window.api.tag.getTagsWithFrequency(),
@@ -208,11 +253,11 @@ export default function BrowsePrototype(): React.JSX.Element {
   }, [posts, selected, viewerOpen, navigate])
 
   const clearFilters = (): void => {
-    setSearch('')
-    setAuthor('')
-    setSelectedTags([])
-    setLevels([0, 10])
-    setAnalyzedOnly(false)
+    resetBrowseState('')
+    if (readAuthorQuery(new URLSearchParams(location.search))) {
+      internalNavigationRef.current = true
+      navigate(location.pathname, { replace: true })
+    }
   }
   const toggleTag = (tag: string): void => {
     setSelectedTags((current) =>
@@ -228,8 +273,10 @@ export default function BrowsePrototype(): React.JSX.Element {
     [creatorRecords]
   )
   const selectAuthor = (secUid: string): void => {
-    setAuthor(secUid)
-    setAuthorOpen(false)
+    resetBrowseState(secUid)
+    if (readAuthorQuery(new URLSearchParams(location.search)) === secUid) return
+    internalNavigationRef.current = true
+    navigate(secUid ? browseUrlForAuthor(secUid) : location.pathname, { replace: true })
   }
   const filteredTags = tags.filter((item) =>
     item.tag.toLowerCase().includes(tagSearch.toLowerCase())
@@ -245,7 +292,9 @@ export default function BrowsePrototype(): React.JSX.Element {
     analyzedOnly
   )
   const authorName = author
-    ? (authors.find((item) => item.sec_uid === author)?.nickname ?? '作者')
+    ? (authors.find((item) => item.sec_uid === author)?.nickname ??
+      creatorRecords.find((item) => item.sec_uid === author)?.nickname ??
+      '作者')
     : '全部作者'
 
   return (
@@ -340,10 +389,7 @@ export default function BrowsePrototype(): React.JSX.Element {
                   onSelect={selectAuthor}
                 >
                   <button
-                    onClick={() => {
-                      setAuthor('')
-                      setAuthorOpen(false)
-                    }}
+                    onClick={() => selectAuthor('')}
                     className={`flex h-8 w-full items-center gap-2 rounded-[6px] px-2 text-left text-[13px] ${
                       !author
                         ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
