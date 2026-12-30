@@ -89,7 +89,7 @@ describe('downloadAndStageMacUpdate + apply-update.sh', () => {
     const root = makeTempDir('dym-mac-upd-bad-')
     const targetApp = join(root, 'dYm.app')
     mkdirSync(join(targetApp, 'Contents', 'MacOS'), { recursive: true })
-    const fakeExec = join(targetApp, 'Contents', 'MacOS', 'dYm')
+    const fakeExec = join(targetApp, 'Contents', 'MacOS', 'dYm').replaceAll('\\', '/')
     writeFileSync(fakeExec, 'old')
 
     const info = {
