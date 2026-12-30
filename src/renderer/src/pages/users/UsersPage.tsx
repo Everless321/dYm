@@ -53,6 +53,12 @@ import {
   type CreatorPlatform
 } from '@shared/platforms'
 import { CreatorSettingsFields, type CreatorFormState } from './CreatorSettingsFields'
+import {
+  canStopBatch,
+  clearStoppingForState,
+  isStoppingBatch,
+  stopOutcomeMessage
+} from './batch-stop'
 
 // 同步计划常用预设见 @/lib/sync-presets（独立文件避免 fast-refresh 限制）
 
@@ -118,7 +124,7 @@ const syncDate = new Intl.DateTimeFormat('sv-SE', {
   hour12: false
 })
 
-function SyncColumns({
+function SyncSummary({
   user,
   running,
   progress
@@ -128,33 +134,23 @@ function SyncColumns({
   progress?: SyncProgress
 }): React.JSX.Element {
   const result = running ? '' : user.last_sync_result
-  const label = running
-    ? '同步中'
-    : result === 'failed'
-      ? '失败'
-      : result === 'cancelled'
-        ? '已取消'
-        : '已完成'
+  const label = running ? '同步中' : result === 'failed' ? '失败' : result === 'cancelled' ? '已取消' : '已完成'
   const color = running ? 'text-[#0A84FF]' : result === 'failed' ? 'text-red-600' : 'text-[#6E6E73]'
+  const fetched = running ? (progress?.fetchedCount ?? 0) : user.last_sync_fetched
+  const added = running ? (progress?.downloadedCount ?? 0) : user.last_sync_downloaded
   return (
-    <>
-      <div className="w-32 text-center text-xs text-[#6E6E73] tabular-nums">
+    <div className="w-44 min-w-0 text-left text-xs tabular-nums">
+      <div className="truncate text-[#6E6E73]">
         {user.last_sync_at ? syncDate.format(user.last_sync_at * 1000) : '从未同步'}
       </div>
-      <div className={`w-40 text-center text-xs tabular-nums ${color}`}>
+      <div className={`mt-1 leading-4 ${color}`}>
         {running || result ? (
-          <>
-            <div>{label}</div>
-            <div className="mt-1">
-              已获取 {running ? (progress?.fetchedCount ?? 0) : user.last_sync_fetched} · 新增{' '}
-              {running ? (progress?.downloadedCount ?? 0) : user.last_sync_downloaded}
-            </div>
-          </>
+          `${label} · 已获取 ${fetched} · 新增 ${added}`
         ) : (
           '—'
         )}
       </div>
-    </>
+    </div>
   )
 }
 
@@ -337,7 +333,10 @@ export default function UsersPage() {
 
   const [batchState, setBatchState] = useState<BatchSyncProgress | null>(null)
   const [requestingBatch, setRequestingBatch] = useState(false)
+  const [stoppingBatchId, setStoppingBatchId] = useState<string | null>(null)
   const batchBusy = requestingBatch || batchState?.status === 'running'
+  const stopBatchVisible = batchState?.status === 'running' && !!batchState.batchId
+  const stopBatchPending = isStoppingBatch(batchState, stoppingBatchId)
   const hasFilter =
     !!searchTerm.trim() ||
     [showInHomeFilter, autoSyncFilter, platformFilter, downloadStatusFilter].some(
@@ -350,12 +349,16 @@ export default function UsersPage() {
     const off = window.api.sync.onBatchProgress((state) => {
       received = true
       setBatchState(state)
-      if (state.status === 'completed') void loadUsers()
+      setStoppingBatchId((prev) => clearStoppingForState(state, prev))
+      if (state.status === 'completed' || state.status === 'stopped') void loadUsers()
     })
     void window.api.sync
       .getBatchState()
       .then((state) => {
-        if (current && !received) setBatchState(state)
+        if (current && !received) {
+          setBatchState(state)
+          setStoppingBatchId((prev) => clearStoppingForState(state, prev))
+        }
       })
       .catch(() => {
         if (current) toast.error('未能读取批量同步进度')
@@ -379,6 +382,35 @@ export default function UsersPage() {
       toast.error(`批量同步未启动：${(error as Error).message}`)
     } finally {
       setRequestingBatch(false)
+    }
+  }
+
+  const handleStopBatch = async (): Promise<void> => {
+    if (!batchState || !canStopBatch(batchState, stoppingBatchId)) return
+    const targetId = batchState.batchId as string
+    setStoppingBatchId(targetId)
+    let keepStopping = false
+    try {
+      const result = await window.api.sync.stopBatch(targetId)
+      keepStopping = result.stopped === true
+      const message = stopOutcomeMessage(result)
+      if (message) {
+        toast.info(message)
+        try {
+          // 旧批次的停止回执可能晚于新批次启动，以后端最新状态为准，避免把新批次显示成停止中。
+          const latest = await window.api.sync.getBatchState()
+          setBatchState(latest)
+          setStoppingBatchId((prev) => clearStoppingForState(latest, prev))
+        } catch {
+          // 读取失败时保留现有状态，不主动影响当前批次。
+        }
+      }
+    } catch (error) {
+      toast.error(`停止批量同步失败：${(error as Error).message}`)
+    } finally {
+      if (!keepStopping) {
+        setStoppingBatchId((prev) => (prev === targetId ? null : prev))
+      }
     }
   }
 
@@ -940,19 +972,40 @@ export default function UsersPage() {
             {batchState && (
               <div
                 role="status"
-                className="border-b border-[#E5E5E7] bg-[#F5F9FF] px-5 py-2 text-xs text-[#34537A] tabular-nums"
+                className="flex items-center justify-between gap-3 border-b border-[#E5E5E7] bg-[#F5F9FF] px-5 py-2 text-xs text-[#34537A] tabular-nums"
               >
-                {batchState.status === 'running'
-                  ? `正在同步 ${Math.min(batchState.processed + 1, batchState.total)}/${batchState.total} ${batchState.currentNickname}`
-                  : `批量同步结束 ${batchState.processed}/${batchState.total}`}{' '}
-                · 成功 {batchState.succeeded} · 失败 {batchState.failed} · 跳过 {batchState.skipped}
+                <div className="min-w-0 truncate">
+                  {batchState.status === 'running'
+                    ? `正在同步 ${Math.min(batchState.processed + 1, batchState.total)}/${batchState.total} ${batchState.currentNickname}`
+                    : batchState.status === 'stopped'
+                      ? `批量同步已停止 ${batchState.processed}/${batchState.total}`
+                      : `批量同步结束 ${batchState.processed}/${batchState.total}`}{' '}
+                  · 成功 {batchState.succeeded} · 失败 {batchState.failed} · 跳过{' '}
+                  {batchState.skipped}
+                </div>
+                {stopBatchVisible && (
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    disabled={stopBatchPending || !canStopBatch(batchState, stoppingBatchId)}
+                    onClick={() => void handleStopBatch()}
+                    className="h-7 shrink-0 border-[#C7D7EB] bg-white px-2 text-xs text-[#34537A] hover:bg-[#EAF2FF]"
+                  >
+                    {stopBatchPending ? (
+                      <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Square className="mr-1 h-3.5 w-3.5" />
+                    )}
+                    {stopBatchPending ? '正在停止...' : '停止批量同步'}
+                  </Button>
+                )}
               </div>
             )}
             <div className="overflow-x-auto">
-              <div className="min-w-[1140px]">
+              <div>
                 {/* Table Header */}
                 <div className="h-12 flex items-center px-5 bg-[#F5F5F7] text-[12px] font-semibold text-[#6E6E73] uppercase tracking-wide">
-                  <div className="w-10">
+                  <div className="w-9">
                     <Checkbox
                       checked={
                         paginatedUsers.length > 0 &&
@@ -961,15 +1014,13 @@ export default function UsersPage() {
                       onCheckedChange={handleSelectAll}
                     />
                   </div>
-                  <div className="flex-1">用户</div>
-                  <div className="w-28 text-center">粉丝</div>
-                  <div className="w-32 text-center">下载进度</div>
-                  <div className="w-16 text-center">限制</div>
-                  <div className="w-32 text-center">最近同步时间</div>
-                  <div className="w-40 text-center">本次同步</div>
-                  <div className="w-24 text-center">同步</div>
-                  <div className="w-20 text-center">首页</div>
-                  <div className="w-56 text-right">操作</div>
+                  <div className="min-w-0 flex-1">用户</div>
+                  <div className="w-20 text-center">粉丝</div>
+                  <div className="w-24 text-center">下载进度</div>
+                  <div className="w-14 text-center">限制</div>
+                  <div className="w-44">最近同步</div>
+                  <div className="w-12 text-center">首页</div>
+                  <div className="w-52 text-right">操作</div>
                 </div>
 
                 {/* Table Body */}
@@ -991,7 +1042,7 @@ export default function UsersPage() {
                       }`}
                     >
                       {/* 行内控件自己处理点击，不冒泡到整行，否则会顺带打开详情 */}
-                      <div className="w-10" onClick={(e) => e.stopPropagation()}>
+                      <div className="w-9" onClick={(e) => e.stopPropagation()}>
                         <Checkbox
                           checked={selectedIds.has(user.id)}
                           onCheckedChange={() => handleToggleSelect(user.id)}
@@ -1005,18 +1056,29 @@ export default function UsersPage() {
                           </AvatarFallback>
                         </Avatar>
                         <div className="min-w-0">
-                          <p className="font-medium text-[#1D1D1F] truncate">
-                            {user.nickname}
-                            <span className="ml-2 align-middle text-[10px] font-medium text-[#6E6E73]">
+                          <p className="truncate font-medium text-[#1D1D1F]">{user.nickname}</p>
+                          <p className="mt-0.5 flex min-w-0 items-center gap-1.5 text-xs text-[#A1A1A6]">
+                            <span className="truncate">
+                              @{user.unique_id || user.short_id || '-'}
+                            </span>
+                            <span className="shrink-0 text-[10px] font-medium text-[#6E6E73]">
                               {CREATOR_PLATFORM_LABEL[normalizeCreatorPlatform(user.platform)]}
                             </span>
-                          </p>
-                          <p className="text-xs text-[#A1A1A6] truncate">
-                            @{user.unique_id || user.short_id || '-'}
+                            {user.auto_sync ? (
+                              <span
+                                className="inline-flex shrink-0 items-center gap-0.5 text-[10px] font-medium text-green-600"
+                                title="自动同步"
+                              >
+                                <Clock className="h-3 w-3" />
+                                自动
+                              </span>
+                            ) : (
+                              <span className="shrink-0 text-[10px] text-[#A1A1A6]">手动</span>
+                            )}
                           </p>
                         </div>
                       </div>
-                      <div className="w-28 text-center">
+                      <div className="w-20 text-center">
                         <Badge
                           variant="outline"
                           className="font-medium border-[#E5E5E7] text-[#6E6E73]"
@@ -1024,7 +1086,7 @@ export default function UsersPage() {
                           {formatCompactNumber(user.follower_count)}
                         </Badge>
                       </div>
-                      <div className="w-32 flex flex-col items-center gap-1">
+                      <div className="w-24 flex flex-col items-center gap-1">
                         <span className="text-sm font-medium text-[#1D1D1F]">
                           {user.downloaded_count} / {user.aweme_count}
                         </span>
@@ -1037,31 +1099,18 @@ export default function UsersPage() {
                           />
                         </div>
                       </div>
-                      <div className="w-16 text-center">
+                      <div className="w-14 text-center">
                         <span className="text-sm text-[#6E6E73]">
                           {user.max_download_count > 0 ? user.max_download_count : '-'}
                         </span>
                       </div>
-                      <SyncColumns
+                      <SyncSummary
                         user={user}
                         running={syncingUserIds.has(user.id)}
                         progress={syncProgressMap.get(user.id)}
                       />
-                      <div className="w-24 flex flex-col items-center gap-1">
-                        {user.auto_sync ? (
-                          <Badge
-                            variant="outline"
-                            className="text-xs border-green-500 text-green-600"
-                          >
-                            <Clock className="h-3 w-3 mr-1" />
-                            自动
-                          </Badge>
-                        ) : (
-                          <span className="text-xs text-[#A1A1A6]">手动</span>
-                        )}
-                      </div>
                       <div
-                        className="w-20 flex justify-center"
+                        className="w-12 flex justify-center"
                         onClick={(e) => e.stopPropagation()}
                       >
                         <Switch
@@ -1070,7 +1119,7 @@ export default function UsersPage() {
                         />
                       </div>
                       <div
-                        className="w-56 flex justify-end gap-1 opacity-60 group-hover:opacity-100 transition-opacity"
+                        className="w-52 flex justify-end gap-0.5 opacity-60 group-hover:opacity-100 transition-opacity"
                         onClick={(e) => e.stopPropagation()}
                       >
                         {syncingUserIds.has(user.id) ? (
