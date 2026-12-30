@@ -1,3 +1,4 @@
+import { BilibiliApiError } from './client'
 import { execFile } from 'child_process'
 import { createWriteStream, mkdirSync, rmSync, unlinkSync, writeFileSync } from 'fs'
 import { join } from 'path'
@@ -39,6 +40,28 @@ const SIDE_FILE_TIMEOUT_MS = 20_000
 
 export const PREVIEW_ONLY_MESSAGE = '充电专属或付费作品，当前账号只能试看'
 
+/** 明确表示作品已无法恢复的业务码：-404 无此稿件、62002 稿件不可见、62012 仅 UP 主自己可见 */
+const PERMANENT_UNAVAILABLE_CODES = new Set([-404, 62002, 62012])
+
+type SingleDownloadOutcome =
+  | { status: 'downloaded' }
+  | { status: 'failed' }
+  | { status: 'locked' }
+  | { status: 'unavailable'; reason: string }
+
+interface UnavailableWork {
+  id: string
+  reason: string
+}
+
+function permanentUnavailableReason(error: unknown): string | null {
+  if (!(error instanceof BilibiliApiError)) return null
+  const code = error.code
+  if (typeof code !== 'number' || !PERMANENT_UNAVAILABLE_CODES.has(code)) return null
+  const message = error instanceof Error ? error.message : String(error)
+  return `B站接口业务码 ${code}：${message}`
+}
+
 /** 只能拿到试看片段（充电专属、付费）。跳过，不当成下载失败 */
 class BilibiliPreviewOnlyError extends Error {}
 
@@ -72,7 +95,14 @@ export interface BilibiliDownloadProgress {
 export async function downloadBilibiliCreator(
   user: DbUser,
   hooks: BilibiliDownloadHooks
-): Promise<{ downloaded: number; skipped: number; locked: number; aborted: boolean }> {
+): Promise<{
+  downloaded: number
+  skipped: number
+  locked: number
+  aborted: boolean
+  unavailable: number
+  unavailableItems: UnavailableWork[]
+}> {
   if (!bilibiliCookie()) throw new Error('请先配置哔哩哔哩 Cookie')
   const settings = parseBilibiliCreatorSettings(user.platform_settings)
   if (!hasRequestedOutput(settings)) {
@@ -165,12 +195,14 @@ export async function downloadBilibiliCreator(
 
   if (hooks.isAborted()) {
     incremental?.markIncomplete('cancelled')
-    return { downloaded: 0, skipped, locked: 0, aborted: true }
+    return { downloaded: 0, skipped, locked: 0, aborted: true, unavailable: 0, unavailableItems: [] }
   }
 
   const total = pending.length
   let downloaded = 0
   let locked = 0
+  let unavailable = 0
+  const unavailableItems: UnavailableWork[] = []
   let finished = 0
   // 风控后立即停：已在下载的作品自然结束，不再领取新作品
   let riskError: BilibiliRiskControlError | null = null
@@ -189,11 +221,17 @@ export async function downloadBilibiliCreator(
     hooks.concurrency,
     {
       shouldStop: () => hooks.isAborted() || riskError !== null,
-      onComplete: (_index, result) => {
+      onComplete: (index, result) => {
         if (result instanceof BilibiliRiskControlError) riskError = result
         finished += 1
-        if (result === 'downloaded') downloaded += 1
-        if (result === 'locked') locked += 1
+        if (result && 'status' in result) {
+          if (result.status === 'downloaded') downloaded += 1
+          if (result.status === 'locked') locked += 1
+          if (result.status === 'unavailable') {
+            unavailable += 1
+            unavailableItems.push({ id: pending[index]?.bvid ?? '', reason: result.reason })
+          }
+        }
         hooks.onProgress?.({
           current: finished,
           total,
@@ -211,7 +249,8 @@ export async function downloadBilibiliCreator(
     incremental?.markIncomplete('risk-control')
     throw riskError
   }
-  const failedDownloads = Math.max(0, finished - downloaded - locked)
+  // 永久失效作品单独计数：不计成功，也不阻断其它作品与增量锚点
+  const failedDownloads = Math.max(0, finished - downloaded - locked - unavailable)
   if (incremental) {
     if (hooks.isAborted()) incremental.markIncomplete('cancelled')
     if (failedDownloads > 0) incremental.markIncomplete('download-failed')
@@ -219,7 +258,14 @@ export async function downloadBilibiliCreator(
       incremental.commit()
     }
   }
-  return { downloaded, skipped, locked, aborted: hooks.isAborted() }
+  return {
+    downloaded,
+    skipped,
+    locked,
+    aborted: hooks.isAborted(),
+    unavailable,
+    unavailableItems
+  }
 }
 
 export function lockedNote(locked: number): string {
@@ -232,8 +278,8 @@ async function downloadOneVideo(
   settings: BilibiliCreatorSettings,
   source: 'task' | 'sync' | 'single',
   requestedPage?: number
-): Promise<'downloaded' | 'failed' | 'locked'> {
-  if (getPostByAwemeId(bvid)) return 'failed'
+): Promise<SingleDownloadOutcome> {
+  if (getPostByAwemeId(bvid)) return { status: 'failed' }
   const folder = join(getDownloadPath(), user.sec_uid, bvid)
   try {
     const detail = await fetchVideoDetail({ bvid })
@@ -280,16 +326,21 @@ async function downloadOneVideo(
       video_path: folder
     })
     emitPostDownloaded(post, folder, source)
-    return 'downloaded'
+    return { status: 'downloaded' }
   } catch (error) {
     rmSync(folder, { recursive: true, force: true })
     if (error instanceof BilibiliPreviewOnlyError) {
       console.warn(`[Bilibili] 只能试看，跳过 ${bvid}：${error.message}`)
-      return 'locked'
+      return { status: 'locked' }
+    }
+    const unavailableReason = permanentUnavailableReason(error)
+    if (unavailableReason) {
+      console.warn(`[Bilibili] 作品已永久不可用，记录警告并跳过 ${bvid}：${unavailableReason}`)
+      return { status: 'unavailable', reason: unavailableReason }
     }
     console.error(`[Bilibili] 下载失败 ${bvid}:`, error)
     if (error instanceof BilibiliRiskControlError) throw error
-    return 'failed'
+    return { status: 'failed' }
   }
 }
 

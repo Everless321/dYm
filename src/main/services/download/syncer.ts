@@ -68,11 +68,20 @@ interface SyncState {
 }
 
 /** 一次同步的最终结果。失败不抛出而是收敛在这里，调用方（调度器 / IPC）据此记录日志 */
+export interface UnavailableWork {
+  id: string
+  reason: string
+}
+
 export interface SyncResult {
   status: 'completed' | 'cancelled' | 'failed'
   downloaded: number
   skipped: number
   error?: string
+  /** 本次从平台确证的永久失效作品数（未下载、未计成功，也未阻断锚点） */
+  unavailable?: number
+  /** 永久失效作品列表，便于调用方/日志排查；不计入下载失败 */
+  unavailableItems?: UnavailableWork[]
 }
 
 const runningSyncs: Map<number, SyncState> = new Map()
@@ -184,6 +193,8 @@ export async function startUserSync(
   let skippedCount = 0
   let fetchedCount = 0
   let failedDownloads = 0
+  let unavailableCount = 0
+  const unavailableItems: UnavailableWork[] = []
   let finishStatus: 'completed' | 'cancelled' | 'failed' = 'failed'
   let failureMessage: string | undefined
 
@@ -238,6 +249,8 @@ export async function startUserSync(
         createTime?: string
         musicStatus?: number
         musicPlayUrl?: string
+        /** polydl 从作品状态返回的结构化标记；用于确认作品是否已永久不可用 */
+        isProhibited?: boolean
       }
     }
     const videosToDownload: VideoToDownload[] = []
@@ -318,6 +331,16 @@ export async function startUserSync(
           continue
         }
 
+        // 只认 polydl 暴露的结构化永久状态：禁止/异常私密状态。
+        // CDN 404、超时、校验失败等都不在这里判死，仍按临时失败阻断锚点。
+        const unavailableReason = douyinUnavailableReason(awemeData)
+        if (unavailableReason) {
+          unavailableCount++
+          unavailableItems.push({ id: awemeId, reason: unavailableReason })
+          console.warn(`[Syncer] 作品已永久不可用，记录警告并跳过 ${awemeId}：${unavailableReason}`)
+          continue
+        }
+
         videosToDownload.push({ awemeId, awemeData })
 
         if (maxDownloadCount > 0 && videosToDownload.length >= maxDownloadCount) {
@@ -366,6 +389,22 @@ export async function startUserSync(
       sharePostList(user.sec_uid, listed, platformEndOfList && maxDownloadCount === 0)
     }
 
+    if (unavailableCount > 0) {
+      const detail = unavailableItems
+        .slice(0, 10)
+        .map((item) => `${item.id}（${item.reason}）`)
+        .join('、')
+      logUserSync({
+        userId,
+        nickname: user.nickname,
+        trigger,
+        level: 'warn',
+        stage: 'sync-unavailable',
+        message: `发现 ${unavailableCount} 个作品永久失效，已记录并跳过：${detail}${unavailableItems.length > 10 ? ' 等' : ''}`,
+        counts: { fetched: fetchedCount, skipped: skippedCount, failed: unavailableCount }
+      })
+    }
+
     if (syncState?.abort) {
       scan.markIncomplete('cancelled')
       finishStatus = 'cancelled'
@@ -394,7 +433,13 @@ export async function startUserSync(
         fetchedCount,
         message: '同步已取消'
       })
-      return { status: finishStatus, downloaded: downloadedCount, skipped: skippedCount }
+      return {
+        status: finishStatus,
+        downloaded: downloadedCount,
+        skipped: skippedCount,
+        unavailable: unavailableCount,
+        unavailableItems
+      }
     }
 
     logUserSync({
@@ -442,7 +487,13 @@ export async function startUserSync(
         fetchedCount,
         message: `${user.nickname} 无新作品，跳过 ${skippedCount} 个已下载`
       })
-      return { status: finishStatus, downloaded: downloadedCount, skipped: skippedCount }
+      return {
+        status: finishStatus,
+        downloaded: downloadedCount,
+        skipped: skippedCount,
+        unavailable: unavailableCount,
+        unavailableItems
+      }
     }
 
     // 共享计划：先一次查出哪些作品池里有，只对这些走共享池
@@ -704,7 +755,9 @@ export async function startUserSync(
     status: finishStatus,
     downloaded: downloadedCount,
     skipped: skippedCount,
-    error: failureMessage
+    error: failureMessage,
+    unavailable: unavailableCount,
+    unavailableItems
   }
 }
 
@@ -720,7 +773,9 @@ async function syncPlatformUser(
   let downloaded = 0,
     skipped = 0,
     fetched = 0,
-    locked = 0
+    locked = 0,
+    unavailable = 0
+  let unavailableItems: UnavailableWork[] = []
   let status: SyncResult['status'] = 'failed'
   let error: string | undefined
   let notice = ''
@@ -767,9 +822,24 @@ async function syncPlatformUser(
     downloaded = result.downloaded
     skipped = result.skipped
     if ('locked' in result) locked = Number(result.locked)
+    if ('unavailable' in result) unavailable = Number(result.unavailable)
+    if ('unavailableItems' in result) unavailableItems = result.unavailableItems
     if ('notice' in result && result.notice) notice = String(result.notice)
     status = result.aborted ? 'cancelled' : 'completed'
-    const failed = fetched - skipped - downloaded - locked
+    const failed = fetched - skipped - downloaded - locked - unavailable
+    if (unavailable > 0) {
+      const detail = unavailableItems
+        .slice(0, 10)
+        .map((item) => `${item.id}（${item.reason}）`)
+        .join('、')
+      logUserSync({
+        ...context,
+        level: 'warn',
+        stage: 'sync-unavailable',
+        message: `发现 ${unavailable} 个作品永久失效，已记录并跳过：${detail}${unavailableItems.length > 10 ? ' 等' : ''}`,
+        counts: { fetched, failed: unavailable }
+      })
+    }
     if (!result.aborted && (failed > 0 || notice))
       throw new Error(notice || `${failed} 个作品下载失败`)
   } catch (cause) {
@@ -797,7 +867,12 @@ async function syncPlatformUser(
     level: ok ? 'success' : cancelled ? 'warn' : 'error',
     stage: ok ? 'sync-done' : `sync-${status}`,
     message,
-    counts: { fetched, success: downloaded, skipped: skipped + locked }
+    counts: {
+      fetched,
+      success: downloaded,
+      skipped: skipped + locked,
+      failed: unavailable > 0 ? unavailable : undefined
+    }
   })
   sendProgress({
     userId,
@@ -810,7 +885,19 @@ async function syncPlatformUser(
     fetchedCount: fetched,
     message
   })
-  return { status, downloaded, skipped, error }
+  return { status, downloaded, skipped, error, unavailable, unavailableItems }
+}
+
+/** polydl 明确暴露的不可用标记才判永久失效，不看错误文案。 */
+function douyinUnavailableReason(data: {
+  isProhibited?: boolean | number | string
+}): string | null {
+  const prohibited = data.isProhibited
+  if (prohibited === true || prohibited === 1 || prohibited === '1') {
+    return '作品被平台标记为禁止（isProhibited）'
+  }
+  // Unknown privacy values do not prove that an item was deleted.
+  return null
 }
 
 export function stopUserSync(userId: number): void {

@@ -80,4 +80,29 @@ describe('withApiThrottle', () => {
     await vi.runAllTimersAsync()
     expect(await result).toBeInstanceOf(BilibiliRiskControlError)
   })
+
+  it('接口业务错误码抛 BilibiliApiError 并保留 code（非风控）', async () => {
+    const { biliData, BilibiliApiError, BilibiliRiskControlError } = await loadClient()
+    const { net } = await import('electron')
+    vi.mocked(net.fetch).mockResolvedValue(
+      new Response(JSON.stringify({ code: 62002, message: '稿件不可见' }), { status: 200 })
+    )
+    const pending = biliData('https://api.bilibili.com/test').catch((error: Error) => error)
+    await vi.runAllTimersAsync()
+    const error = await pending
+    expect(error).toBeInstanceOf(BilibiliApiError)
+    expect((error as { code?: number }).code).toBe(62002)
+    expect(error).not.toBeInstanceOf(BilibiliRiskControlError)
+  })
+
+  it('HTTP 404 和网络错误不包装成 BilibiliApiError，按临时失败处理', async () => {
+    const { biliData, BilibiliApiError } = await loadClient()
+    const { net } = await import('electron')
+    vi.mocked(net.fetch).mockResolvedValue(new Response('', { status: 404 }))
+    const first = biliData('https://api.bilibili.com/test').catch((error: Error) => error)
+    await vi.runAllTimersAsync()
+    const error = await first
+    expect(error).not.toBeInstanceOf(BilibiliApiError)
+    expect(error).toMatchObject({ message: expect.stringContaining('HTTP 404') })
+  })
 })

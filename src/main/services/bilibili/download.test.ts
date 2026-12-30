@@ -1,3 +1,4 @@
+import { BilibiliApiError } from './client'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 const settings: Record<string, string> = {}
@@ -41,7 +42,8 @@ const fetchPublicationPage = vi.fn(defaultPublication)
 // 默认详情一律失败，作品不会真正下载，只测挑选逻辑
 const fetchVideoDetail = vi.fn()
 const fetchPlayUrl = vi.fn()
-vi.mock('./client', () => ({
+vi.mock('./client', async () => ({
+  BilibiliApiError: (await vi.importActual<typeof import('./client')>('./client')).BilibiliApiError,
   BilibiliRiskControlError: class extends Error {},
   bilibiliCookie: () => 'SESSDATA=x',
   bilibiliHeaders: () => ({}),
@@ -304,6 +306,56 @@ describe('downloadBilibiliCreator 增量同步', () => {
     const second = await runIncremental({ scope: 'sync' })
     expect(second).toMatchObject({ downloaded: 1, aborted: false })
     expect(anchorsOf('sync')).toEqual(ids)
+  })
+
+  it('单作品永久失效（62002）：记警告、不计成功，仍可提交锚点', async () => {
+    const ids = [bvid(0)]
+    setPublicationList(ids, 1)
+    fetchVideoDetail.mockImplementation(async () => {
+      throw new BilibiliApiError(62002, '稿件不可见')
+    })
+    const result = await runIncremental({ scope: 'sync' })
+    expect(result).toMatchObject({
+      downloaded: 0,
+      locked: 0,
+      aborted: false,
+      unavailable: 1,
+      unavailableItems: [{ id: bvid(0) }]
+    })
+    expect(createPost).not.toHaveBeenCalled()
+    expect(anchorsOf('sync')).toEqual(ids)
+    expect(console.warn).toHaveBeenCalledWith(expect.stringContaining('永久不可用'))
+  })
+
+  it('永久失效不阻断其它作品：其它作品照常下载且锚点推进', async () => {
+    const ids = [bvid(0), bvid(1)]
+    setPublicationList(ids, 2)
+    fetchVideoDetail.mockImplementation(async (input: { bvid: string }) => {
+      if (input.bvid === ids[0]) throw new BilibiliApiError(-404, '啥都木有')
+      return detail({ bvid: input.bvid })
+    })
+    const result = await runIncremental({ scope: 'sync' })
+    expect(result).toMatchObject({
+      downloaded: 1,
+      skipped: 0,
+      unavailable: 1,
+      unavailableItems: [{ id: ids[0] }]
+    })
+    expect(createPost).toHaveBeenCalledTimes(1)
+    expect(createPost.mock.calls[0][0]).toMatchObject({ aweme_id: ids[1] })
+    expect(anchorsOf('sync')).toEqual(ids)
+  })
+
+  it('审核中（62004）等临时业务码不判永久失效，仍不提交锚点', async () => {
+    const ids = [bvid(0)]
+    setPublicationList(ids, 1)
+    fetchVideoDetail.mockImplementation(async () => {
+      throw new BilibiliApiError(62004, '稿件审核中')
+    })
+    const result = await runIncremental({ scope: 'sync' })
+    expect(result).toMatchObject({ downloaded: 0, unavailable: 0, unavailableItems: [] })
+    expect(anchorsOf('sync')).toBeNull()
+    expect(console.error).toHaveBeenCalled()
   })
 
   it('翻页中途取消不提交', async () => {

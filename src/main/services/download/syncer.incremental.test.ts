@@ -98,7 +98,12 @@ const TABLE = 'incremental_sync_state'
 
 function page(
   ids: string[],
-  options: { hasMore?: boolean; statusCode?: number | null; pinned?: boolean[] } = {}
+  options: {
+    hasMore?: boolean
+    statusCode?: number | null
+    pinned?: boolean[]
+    flags?: Record<string, { isProhibited?: boolean | number; privateStatus?: number }>
+  } = {}
 ) {
   const pinned = options.pinned ?? []
   return {
@@ -112,7 +117,8 @@ function page(
         caption: '',
         desc: '',
         descRaw: '',
-        createTime: '2026-01-01'
+        createTime: '2026-01-01',
+        ...options.flags?.[id]
       })),
     toRaw: () => ({
       aweme_list: ids.map((id, i) => ({ aweme_id: id, is_top: pinned[i] === true ? 1 : 0 }))
@@ -218,6 +224,58 @@ describe('startUserSync 抖音增量', () => {
     state.pages = [page(['n1', 'a', 'b'], { hasMore: true })]
     const result = await startUserSync(1)
     expect(result).toMatchObject({ status: 'failed', downloaded: 0 })
+    expect(anchorsOf('sync')).toEqual(['a', 'b'])
+    expect(state.shareCalls[0]).toMatchObject({ complete: false })
+  })
+
+  it('永久失效作品记警告和可查失败，不阻断其它作品与锚点推进', async () => {
+    seedAnchors(['a', 'b'])
+    state.posts.set('a', { aweme_id: 'a' })
+    state.posts.set('b', { aweme_id: 'b' })
+    state.pages = [
+      page(['bad', 'bad2', 'good', 'a', 'b'], {
+        hasMore: true,
+        flags: {
+          bad: { isProhibited: true },
+          bad2: { isProhibited: true }
+        }
+      })
+    ]
+    const result = await startUserSync(1)
+    expect(result).toMatchObject({
+      status: 'completed',
+      downloaded: 1,
+      skipped: 2,
+      unavailable: 2,
+      unavailableItems: [
+        { id: 'bad', reason: expect.stringContaining('isProhibited') },
+        { id: 'bad2', reason: expect.stringContaining('isProhibited') }
+      ]
+    })
+    expect(state.posts.has('good')).toBe(true)
+    expect(state.posts.has('bad')).toBe(false)
+    expect(state.posts.has('bad2')).toBe(false)
+    expect(anchorsOf('sync')).toEqual(['bad', 'bad2', 'good', 'a', 'b'])
+    const warn = state.emitSyncLog.mock.calls
+      .map((call) => call[0] as { stage?: string; level?: string; message?: string; counts?: { failed?: number } })
+      .find((entry) => entry.stage === 'sync-unavailable')
+    expect(warn).toMatchObject({ level: 'warn', counts: { failed: 2 } })
+    expect(warn?.message).toContain('bad')
+  })
+
+  it('同时存在临时下载失败时仍失败且不提交锚点', async () => {
+    seedAnchors(['a', 'b'])
+    state.posts.set('a', { aweme_id: 'a' })
+    state.posts.set('b', { aweme_id: 'b' })
+    state.failIds.add('good')
+    state.pages = [
+      page(['bad', 'good', 'a', 'b'], {
+        hasMore: true,
+        flags: { bad: { isProhibited: true } }
+      })
+    ]
+    const result = await startUserSync(1)
+    expect(result).toMatchObject({ status: 'failed', downloaded: 0, unavailable: 1 })
     expect(anchorsOf('sync')).toEqual(['a', 'b'])
     expect(state.shareCalls[0]).toMatchObject({ complete: false })
   })
