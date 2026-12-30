@@ -14,6 +14,7 @@ import {
   Calendar,
   FileText,
   Play,
+  RotateCw,
   Square,
   Zap
 } from 'lucide-react'
@@ -216,8 +217,17 @@ export default function TaskDetailPage() {
                 onClick={handleStartDownload}
                 className="bg-[#0A84FF] hover:bg-[#0A84FF]/90 text-white"
               >
-                <Play className="h-4 w-4 mr-2" />
-                开始下载
+                {task.status === 'failed' ? (
+                  <>
+                    <RotateCw className="h-4 w-4 mr-2" />
+                    重试下载
+                  </>
+                ) : (
+                  <>
+                    <Play className="h-4 w-4 mr-2" />
+                    开始下载
+                  </>
+                )}
               </Button>
             )}
           </>

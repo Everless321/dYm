@@ -11,6 +11,7 @@ import {
   FolderOpen,
   Images,
   Maximize,
+  Minimize,
   Pause,
   Play,
   Plus,
@@ -42,6 +43,8 @@ interface MediaViewerProps {
 const IMAGE_AUTO_INTERVAL = 3000
 /** 长按空格多久进 2 倍速（与系统键盘重复延迟无关，用定时器判定） */
 const HOLD_DELAY = 250
+/** 全屏播放时无操作多久自动隐藏悬浮控制条 */
+const FS_CONTROLS_HIDE_DELAY = 2500
 const RATES = [0.5, 0.75, 1, 1.25, 1.5, 2]
 
 function fmtTime(sec: number): string {
@@ -83,6 +86,8 @@ export function MediaViewer({
   const [rateMenuOpen, setRateMenuOpen] = useState(false)
   const [loop, setLoop] = useState(false)
   const [boosted, setBoosted] = useState(false)
+  const [isFullscreen, setIsFullscreen] = useState(false)
+  const [fsControlsVisible, setFsControlsVisible] = useState(true)
 
   const audioRef = useRef<HTMLAudioElement | null>(null)
   const autoTimerRef = useRef<ReturnType<typeof setInterval> | null>(null)
@@ -90,6 +95,9 @@ export function MediaViewer({
   const progressRef = useRef<HTMLDivElement | null>(null)
   const stageRef = useRef<HTMLDivElement | null>(null)
   const holdTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const fsHideTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const controlsHoverRef = useRef(false)
+  const lastFsExitAtRef = useRef(0)
   const spaceHeldRef = useRef(false)
   const seekingRef = useRef(false)
   const volumeDragRef = useRef(false)
@@ -279,12 +287,86 @@ export function MediaViewer({
     else v.pause()
   }, [])
 
-  /** Esc 关闭；←/→ 切上/下一个作品；Space 播放暂停，长按 2 倍速 */
+  const scheduleFsControlsHide = useCallback((): void => {
+    if (fsHideTimerRef.current) {
+      clearTimeout(fsHideTimerRef.current)
+      fsHideTimerRef.current = null
+    }
+    if (
+      !isFullscreen ||
+      !isVideo ||
+      !playing ||
+      rateMenuOpen ||
+      controlsHoverRef.current ||
+      seekingRef.current ||
+      volumeDragRef.current
+    ) {
+      return
+    }
+    fsHideTimerRef.current = setTimeout(() => {
+      setFsControlsVisible(false)
+    }, FS_CONTROLS_HIDE_DELAY)
+  }, [isFullscreen, isVideo, playing, rateMenuOpen])
+
+  const revealFsControls = useCallback((): void => {
+    setFsControlsVisible(true)
+    scheduleFsControlsHide()
+  }, [scheduleFsControlsHide])
+
+  useEffect(() => {
+    const onFullscreenChange = (): void => {
+      const active = Boolean(stageRef.current && document.fullscreenElement === stageRef.current)
+      setIsFullscreen(active)
+      if (!active) {
+        lastFsExitAtRef.current = Date.now()
+        if (fsHideTimerRef.current) {
+          clearTimeout(fsHideTimerRef.current)
+          fsHideTimerRef.current = null
+        }
+        controlsHoverRef.current = false
+        setFsControlsVisible(true)
+      }
+    }
+    document.addEventListener('fullscreenchange', onFullscreenChange)
+    return () => {
+      document.removeEventListener('fullscreenchange', onFullscreenChange)
+      if (fsHideTimerRef.current) {
+        clearTimeout(fsHideTimerRef.current)
+        fsHideTimerRef.current = null
+      }
+    }
+  }, [])
+
+  useEffect(() => {
+    if (!open && stageRef.current && document.fullscreenElement === stageRef.current) {
+      void document.exitFullscreen()
+    }
+  }, [open])
+
+  useEffect(() => {
+    if (!isFullscreen) return
+    revealFsControls()
+    return () => {
+      if (fsHideTimerRef.current) {
+        clearTimeout(fsHideTimerRef.current)
+        fsHideTimerRef.current = null
+      }
+    }
+  }, [isFullscreen, post?.id, revealFsControls])
+
+  /** Esc 退出全屏或关闭；←/→ 切上/下一个作品；Space 播放暂停，长按 2 倍速 */
   useEffect(() => {
     if (!open) return
     const onKeyDown = (e: KeyboardEvent): void => {
       if (isTypingTarget(e.target)) return
       if (e.key === 'Escape') {
+        if (document.fullscreenElement) {
+          void document.exitFullscreen()
+          return
+        }
+        if (Date.now() - lastFsExitAtRef.current < 300) {
+          return
+        }
         onOpenChange(false)
         return
       }
@@ -428,9 +510,39 @@ export function MediaViewer({
         onClick={(e) => e.stopPropagation()}
       >
         {/* 左侧播放器 */}
-        <div className="flex min-w-0 flex-1 flex-col bg-[#0E0E11]">
+        <div
+          ref={stageRef}
+          onMouseMove={isFullscreen ? revealFsControls : undefined}
+          className={`relative flex min-w-0 flex-1 flex-col bg-[#0E0E11] ${
+            isFullscreen && !fsControlsVisible ? 'cursor-none' : ''
+          }`}
+        >
           {/* PlayerTop */}
-          <div className="flex shrink-0 items-center gap-2.5 px-[18px] py-[14px]">
+          <div
+            onMouseEnter={
+              isFullscreen
+                ? () => {
+                    controlsHoverRef.current = true
+                    revealFsControls()
+                  }
+                : undefined
+            }
+            onMouseLeave={
+              isFullscreen
+                ? () => {
+                    controlsHoverRef.current = false
+                    scheduleFsControlsHide()
+                  }
+                : undefined
+            }
+            className={`flex shrink-0 items-center gap-2.5 px-[18px] py-[14px] ${
+              isFullscreen
+                ? `absolute inset-x-0 top-0 z-20 bg-gradient-to-b from-black/75 via-black/40 to-transparent pb-6 transition-opacity duration-200 ${
+                    fsControlsVisible ? 'opacity-100' : 'pointer-events-none opacity-0'
+                  }`
+                : ''
+            }`}
+          >
             <span className="flex h-[22px] items-center gap-1 rounded-[5px] bg-white/10 px-[7px] text-[11px] font-medium text-white">
               {isImages ? <Images size={11} /> : <Play size={11} />}
               {typeLabel}
@@ -463,21 +575,22 @@ export function MediaViewer({
             </button>
             <button
               type="button"
-              onClick={() => onOpenChange(false)}
+              onClick={() => (isFullscreen ? toggleFullscreen() : onOpenChange(false))}
               className="flex items-center gap-1.5"
             >
               <kbd className="flex h-5 items-center rounded border border-white/20 px-1.5 text-[10px] text-white/70">
                 Esc
               </kbd>
-              <span className="text-[11px] text-white/50">关闭</span>
+              <span className="text-[11px] text-white/50">
+                {isFullscreen ? '退出全屏' : '关闭'}
+              </span>
             </button>
           </div>
 
           {/* Stage */}
           <div
-            ref={stageRef}
             className={`relative flex min-h-0 flex-1 items-center justify-center overflow-hidden ${
-              showPostNav ? 'px-[72px]' : ''
+              showPostNav && !isFullscreen ? 'px-[72px]' : ''
             }`}
           >
             {/* 封面模糊背景 */}
@@ -610,7 +723,27 @@ export function MediaViewer({
               <>
                 <button
                   onClick={() => selectAdjacentPost(-1)}
-                  className="absolute left-4 top-1/2 z-10 flex -translate-y-1/2 flex-col items-center gap-1.5"
+                  onMouseEnter={
+                    isFullscreen
+                      ? () => {
+                          controlsHoverRef.current = true
+                          revealFsControls()
+                        }
+                      : undefined
+                  }
+                  onMouseLeave={
+                    isFullscreen
+                      ? () => {
+                          controlsHoverRef.current = false
+                          scheduleFsControlsHide()
+                        }
+                      : undefined
+                  }
+                  className={`absolute left-4 top-1/2 z-10 flex -translate-y-1/2 flex-col items-center gap-1.5 transition-opacity duration-200 ${
+                    isFullscreen && !fsControlsVisible
+                      ? 'pointer-events-none opacity-0'
+                      : 'opacity-100'
+                  }`}
                 >
                   <span className="flex h-11 w-11 items-center justify-center rounded-full border border-white/15 bg-white/15 text-white transition-colors hover:bg-white/25">
                     <ChevronLeft size={20} />
@@ -619,7 +752,27 @@ export function MediaViewer({
                 </button>
                 <button
                   onClick={() => selectAdjacentPost(1)}
-                  className="absolute right-4 top-1/2 z-10 flex -translate-y-1/2 flex-col items-center gap-1.5"
+                  onMouseEnter={
+                    isFullscreen
+                      ? () => {
+                          controlsHoverRef.current = true
+                          revealFsControls()
+                        }
+                      : undefined
+                  }
+                  onMouseLeave={
+                    isFullscreen
+                      ? () => {
+                          controlsHoverRef.current = false
+                          scheduleFsControlsHide()
+                        }
+                      : undefined
+                  }
+                  className={`absolute right-4 top-1/2 z-10 flex -translate-y-1/2 flex-col items-center gap-1.5 transition-opacity duration-200 ${
+                    isFullscreen && !fsControlsVisible
+                      ? 'pointer-events-none opacity-0'
+                      : 'opacity-100'
+                  }`}
                 >
                   <span className="flex h-11 w-11 items-center justify-center rounded-full border border-white/15 bg-white/15 text-white transition-colors hover:bg-white/25">
                     <ChevronRight size={20} />
@@ -632,7 +785,31 @@ export function MediaViewer({
 
           {/* Controls：仅视频有控制条；图集显示张数在 Stage 内 */}
           {isVideo && (
-            <div className="@container flex shrink-0 flex-col gap-2 px-5 pb-3.5 pt-1.5">
+            <div
+              onMouseEnter={
+                isFullscreen
+                  ? () => {
+                      controlsHoverRef.current = true
+                      revealFsControls()
+                    }
+                  : undefined
+              }
+              onMouseLeave={
+                isFullscreen
+                  ? () => {
+                      controlsHoverRef.current = false
+                      scheduleFsControlsHide()
+                    }
+                  : undefined
+              }
+              className={`@container flex shrink-0 flex-col gap-2 px-5 pb-3.5 pt-1.5 ${
+                isFullscreen
+                  ? `absolute inset-x-0 bottom-0 z-20 bg-gradient-to-t from-black/85 via-black/50 to-transparent pt-10 transition-opacity duration-200 ${
+                      fsControlsVisible ? 'opacity-100' : 'pointer-events-none opacity-0'
+                    }`
+                  : ''
+              }`}
+            >
               {/* 进度条 */}
               <div
                 ref={progressRef}
@@ -647,6 +824,7 @@ export function MediaViewer({
                 }}
                 onPointerUp={() => {
                   seekingRef.current = false
+                  if (isFullscreen) scheduleFsControlsHide()
                 }}
               >
                 <div className="h-1 w-full rounded-sm bg-white/15" />
@@ -709,6 +887,7 @@ export function MediaViewer({
                     }}
                     onPointerUp={() => {
                       volumeDragRef.current = false
+                      if (isFullscreen) scheduleFsControlsHide()
                     }}
                   >
                     <div className="h-1 w-full rounded-sm bg-white/20" />
@@ -773,9 +952,9 @@ export function MediaViewer({
                 <button
                   onClick={toggleFullscreen}
                   className="text-white/70 transition-colors hover:text-white"
-                  title="全屏"
+                  title={isFullscreen ? '退出全屏' : '全屏'}
                 >
-                  <Maximize size={16} />
+                  {isFullscreen ? <Minimize size={16} /> : <Maximize size={16} />}
                 </button>
               </div>
             </div>

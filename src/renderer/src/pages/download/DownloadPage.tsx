@@ -1,6 +1,6 @@
 import { Page, PageBody } from '@/components/layout/Page'
 import { PageHeader } from '@/components/layout/PageHeader'
-import { useState, useEffect, useMemo } from 'react'
+import { useState, useEffect, useMemo, useCallback } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { toast } from 'sonner'
 import {
@@ -16,7 +16,10 @@ import {
   ChevronLeft,
   ChevronRight,
   Timer,
-  X
+  X,
+  Play,
+  RotateCw,
+  Square
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -53,29 +56,51 @@ export default function DownloadPage() {
   const [cronError, setCronError] = useState('')
   const [loading, setLoading] = useState(false)
   const [currentPage, setCurrentPage] = useState(1)
+  const [startingIds, setStartingIds] = useState<Set<number>>(new Set())
 
-  useEffect(() => {
-    loadTasks()
-    loadUsers()
-  }, [])
-
-  const loadTasks = async () => {
+  const loadTasks = useCallback(async () => {
     try {
       const data = await window.api.task.getAll()
       setTasks(data)
     } catch (error) {
       toast.error(`加载任务列表失败: ${(error as Error).message}`)
     }
-  }
+  }, [])
 
-  const loadUsers = async () => {
+  const loadUsers = useCallback(async () => {
     try {
       const data = await window.api.user.getAll()
       setUsers(data)
     } catch (error) {
       toast.error(`加载用户列表失败: ${(error as Error).message}`)
     }
-  }
+  }, [])
+
+  useEffect(() => {
+    loadTasks()
+    loadUsers()
+  }, [loadTasks, loadUsers])
+
+  useEffect(() => {
+    const unsubscribe = window.api.download.onProgress((p) => {
+      if (p.status === 'running') {
+        setTasks((prev) =>
+          prev.some((t) => t.id === p.taskId && t.status !== 'running')
+            ? prev.map((t) => (t.id === p.taskId ? { ...t, status: 'running' } : t))
+            : prev
+        )
+      } else if (p.status === 'completed') {
+        toast.success(p.message)
+        void loadTasks()
+      } else if (p.status === 'failed') {
+        toast.error(p.message)
+        void loadTasks()
+      }
+    })
+    return () => unsubscribe()
+  }, [loadTasks])
+
+  const failedTasks = useMemo(() => tasks.filter((t) => t.status === 'failed'), [tasks])
 
   const totalPages = Math.ceil(tasks.length / PAGE_SIZE)
   // 删除任务后列表变短，当前页可能越界
@@ -207,6 +232,43 @@ export default function DownloadPage() {
     }
   }
 
+  const handleStartTask = (task: DbTaskWithUsers): void => {
+    if (task.status === 'running' || startingIds.has(task.id)) return
+    setStartingIds((prev) => new Set(prev).add(task.id))
+    void window.api.download
+      .start(task.id)
+      .catch((error) => {
+        const message = (error as Error).message || '启动任务失败'
+        toast.error(message, { id: `task-start-error-${message}` })
+        void loadTasks()
+      })
+      .finally(() => {
+        setStartingIds((prev) => {
+          if (!prev.has(task.id)) return prev
+          const next = new Set(prev)
+          next.delete(task.id)
+          return next
+        })
+      })
+  }
+
+  const handleStopTask = async (task: DbTaskWithUsers): Promise<void> => {
+    try {
+      await window.api.download.stop(task.id)
+      toast.info('正在停止下载...')
+    } catch (error) {
+      toast.error(`停止下载失败: ${(error as Error).message}`)
+    }
+  }
+
+  const handleRetryAllFailed = (): void => {
+    const targets = failedTasks.filter((t) => !startingIds.has(t.id))
+    if (targets.length === 0) return
+    for (const task of targets) {
+      handleStartTask(task)
+    }
+  }
+
   return (
     <Page>
       <PageHeader
@@ -228,6 +290,17 @@ export default function DownloadPage() {
               <span className="text-base font-semibold text-[#1D1D1F]">任务列表</span>
               <span className="text-[13px] text-[#A1A1A6]">({tasks.length})</span>
             </div>
+            {failedTasks.length > 0 && (
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={handleRetryAllFailed}
+                className="h-8 border-[#E5E5E7] text-[#1D1D1F] hover:bg-[#F2F2F4]"
+              >
+                <RotateCw className="h-3.5 w-3.5 mr-1.5" />
+                重试失败 ({failedTasks.length})
+              </Button>
+            )}
           </div>
 
           {/* Table Header */}
@@ -237,7 +310,7 @@ export default function DownloadPage() {
             <div className="w-24 text-center">状态</div>
             <div className="w-32 text-center">定时同步</div>
             <div className="w-32 text-center">创建时间</div>
-            <div className="w-32 text-right">操作</div>
+            <div className="w-44 text-right">操作</div>
           </div>
 
           {/* Table Body */}
@@ -305,7 +378,49 @@ export default function DownloadPage() {
                   <div className="w-32 text-center text-sm text-[#6E6E73]">
                     {formatUnixTime(task.created_at)}
                   </div>
-                  <div className="w-32 flex justify-end gap-1 opacity-60 group-hover:opacity-100 transition-opacity">
+                  <div
+                    className={`w-44 flex items-center justify-end gap-1 transition-opacity ${
+                      task.status === 'failed' || task.status === 'running'
+                        ? 'opacity-100'
+                        : 'opacity-60 group-hover:opacity-100'
+                    }`}
+                  >
+                    {task.status === 'running' ? (
+                      <Button
+                        variant="ghost"
+                        size="icon"
+                        className="h-8 w-8 text-[#0A84FF] hover:bg-[#E8F0FE] hover:text-[#0A84FF]"
+                        onClick={() => handleStopTask(task)}
+                        title="停止下载"
+                      >
+                        <Square className="h-3.5 w-3.5" />
+                      </Button>
+                    ) : task.status === 'failed' ? (
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        className="h-8 px-2 text-xs text-[#0A84FF] hover:bg-[#E8F0FE] hover:text-[#0A84FF]"
+                        onClick={() => handleStartTask(task)}
+                        disabled={startingIds.has(task.id)}
+                        title="重试任务"
+                      >
+                        <RotateCw
+                          className={`h-3.5 w-3.5 mr-1 ${startingIds.has(task.id) ? 'animate-spin' : ''}`}
+                        />
+                        重试
+                      </Button>
+                    ) : (
+                      <Button
+                        variant="ghost"
+                        size="icon"
+                        className="h-8 w-8 text-[#6E6E73] hover:text-[#0A84FF]"
+                        onClick={() => handleStartTask(task)}
+                        disabled={startingIds.has(task.id)}
+                        title="开始下载"
+                      >
+                        <Play className="h-4 w-4" />
+                      </Button>
+                    )}
                     <Button
                       variant="ghost"
                       size="icon"
