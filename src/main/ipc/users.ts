@@ -1,5 +1,5 @@
 import { ipcMain } from 'electron'
-import { getBatchState, startBatch } from '../services/download/batch-sync'
+import { getBatchState, startBatch, stopBatch } from '../services/download/batch-sync'
 import { join } from 'path'
 import { existsSync } from 'fs'
 import { rm } from 'fs/promises'
@@ -41,6 +41,7 @@ export function registerUserIpc(): void {
   ipcMain.handle('sync:startBatch', (_event, ids: unknown, options?: unknown) =>
     startBatch(ids, { fullSync: readFullSync(options) })
   )
+  ipcMain.handle('sync:stopBatch', (_event, batchId: unknown) => stopBatch(batchId))
   ipcMain.handle('sync:getBatchState', () => getBatchState())
 
   // User IPC handlers

@@ -274,6 +274,7 @@ declare global {
     taskName?: string
     userId?: number
     userNickname?: string
+    targetName?: string
     source?: SyncLogSource
     counts?: SyncLogCounts
   }
@@ -304,13 +305,21 @@ declare global {
 
   interface BatchSyncStartResult {
     started: boolean
+    batchId?: string
     total: number
     skippedRunning: number
     reason?: string
   }
 
+  interface BatchSyncStopResult {
+    stopped: boolean
+    batchId?: string
+    reason?: string
+  }
+
   interface BatchSyncProgress {
-    status: 'running' | 'completed'
+    batchId: string
+    status: 'running' | 'completed' | 'stopped'
     total: number
     processed: number
     succeeded: number
@@ -327,6 +336,7 @@ declare global {
       userIds: number[],
       options?: FullSyncOptions
     ) => Promise<BatchSyncStartResult>
+    stopBatch: (batchId: string) => Promise<BatchSyncStopResult>
     getBatchState: () => Promise<BatchSyncProgress | null>
     onBatchProgress: (callback: (progress: BatchSyncProgress) => void) => () => void
     stop: (userId: number) => Promise<void>
@@ -339,6 +349,7 @@ declare global {
   }
 
   interface SchedulerLog {
+    id?: string
     timestamp: number
     level: 'info' | 'warn' | 'error'
     message: string

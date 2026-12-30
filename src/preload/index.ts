@@ -145,6 +145,8 @@ const syncAPI = {
     options?: { fullSync?: boolean }
   ): Promise<BatchSyncStartResult> =>
     ipcRenderer.invoke('sync:startBatch', userIds, options),
+  stopBatch: (batchId: string): Promise<BatchSyncStopResult> =>
+    ipcRenderer.invoke('sync:stopBatch', batchId),
   getBatchState: (): Promise<BatchSyncProgress | null> => ipcRenderer.invoke('sync:getBatchState'),
   onBatchProgress: (callback: (progress: BatchSyncProgress) => void): (() => void) => {
     const handler = (_event: Electron.IpcRendererEvent, progress: BatchSyncProgress): void =>
