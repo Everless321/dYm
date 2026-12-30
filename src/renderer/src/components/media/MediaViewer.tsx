@@ -516,6 +516,31 @@ export function MediaViewer({
   const playedPct = duration > 0 ? (currentTime / duration) * 100 : 0
   const bufferedPct = duration > 0 ? (buffered / duration) * 100 : 0
 
+  // Only an actively playing video may hide its fullscreen controls.
+  useEffect(() => {
+    chromeRef.current?.setBlocker('playback', isFullscreen && (!isVideo || !playing))
+  }, [isFullscreen, isVideo, playing, post?.id])
+
+  useEffect(() => {
+    const stage = stageRef.current
+    if (!stage || !isFullscreen) return
+    const controls = '[data-player-chrome]'
+    const updateHover = (target: EventTarget | null): void => {
+      const overControls = target instanceof Element && !!target.closest(controls)
+      chromeRef.current?.setBlocker('hover', overControls)
+    }
+    const enter = (event: MouseEvent): void => updateHover(event.target)
+    const leave = (event: MouseEvent): void => updateHover(event.relatedTarget)
+    updateHover(stage.querySelector(controls + ':hover'))
+    stage.addEventListener('mouseover', enter)
+    stage.addEventListener('mouseout', leave)
+    return () => {
+      stage.removeEventListener('mouseover', enter)
+      stage.removeEventListener('mouseout', leave)
+      chromeRef.current?.setBlocker('hover', false)
+    }
+  }, [isFullscreen, post?.id])
+
   if (!open) return null
 
   // 按原型只遮住主内容区，侧边栏保持可见；没有挂载点时退回全窗口
@@ -917,6 +942,7 @@ export function MediaViewer({
                 </span>
                 <div className="relative shrink-0">
                   <button
+                    aria-label="播放倍速"
                     onClick={() => setRateMenuOpen((v) => !v)}
                     className="flex h-[26px] items-center gap-1 rounded-[5px] border border-white/30 bg-white/15 px-2"
                   >

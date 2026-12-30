@@ -1,6 +1,6 @@
 export const CHROME_HIDE_DELAY_MS = 2000
 
-export type ChromeBlocker = 'pointer' | 'seek' | 'volume' | 'menu'
+export type ChromeBlocker = 'playback' | 'hover' | 'pointer' | 'seek' | 'volume' | 'menu'
 
 export interface PlayerChromeCallbacks {
   onHide: () => void
