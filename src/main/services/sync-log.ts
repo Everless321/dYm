@@ -1,5 +1,6 @@
 import { app, BrowserWindow } from 'electron'
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'fs'
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'fs'
+import { mkdir, rename, unlink, writeFile } from 'fs/promises'
 import { dirname, join } from 'path'
 
 /** 同步日志范围：task=下载任务，user=作者同步，system=系统事件 */
@@ -29,6 +30,8 @@ export interface SyncLogInput {
   taskName?: string
   userId?: number
   userNickname?: string
+  /** 通用目标名（如脚本名），用于系统类日志 */
+  targetName?: string
   source?: SyncLogSource
   counts?: SyncLogCounts
 }
@@ -46,19 +49,48 @@ export interface SyncLogFilter {
   limit?: number
 }
 
+/**
+ * 原版调度器 / 自动同步日志的兼容视图。
+ * scheduler:getLogs 与 /logs 页面直接读取统一日志源后映射成这个结构。
+ */
+export interface SchedulerLog {
+  id?: string
+  timestamp: number
+  level: 'info' | 'warn' | 'error'
+  message: string
+  type: 'user' | 'task' | 'system'
+  targetName?: string
+}
+
 /** 持久化上限：重启后只保留最近这么多条 */
 export const MAX_SYNC_LOGS = 500
 /** 单条消息最大长度，超出截断 */
 export const MAX_SYNC_LOG_MESSAGE_LENGTH = 400
-
-const LOG_FILE_NAME = 'sync-logs.json'
+/** 统一日志目录（放在 <userData>/logs 下，与主进程日志同目录） */
+export const ACTIVITY_LOG_DIR = 'logs'
+/** 统一日志文件名：调度日志与任务/作者同步日志共用这一份权威记录 */
+export const ACTIVITY_LOG_FILE_NAME = 'activity.json'
+/** 旧版独立日志文件：只做一次性兼容读取，不再写入 */
+export const LEGACY_SYNC_LOG_FILE_NAME = 'sync-logs.json'
+/** 批量异步刷盘的防抖间隔 */
+export const SYNC_LOG_FLUSH_DELAY_MS = 300
 
 let entries: SyncLogEntry[] = []
 let loaded = false
 let idSeq = 0
+let dirty = false
+let closed = false
+let writeEpoch = 0
+let flushTimer: ReturnType<typeof setTimeout> | null = null
+let pendingFlush: Promise<void> | null = null
+let exitHookRegistered = false
 
 function getLogFilePath(): string {
-  return join(app.getPath('userData'), LOG_FILE_NAME)
+  return join(app.getPath('userData'), ACTIVITY_LOG_DIR, ACTIVITY_LOG_FILE_NAME)
+}
+
+function getLegacyLogFilePath(): string {
+  return join(app.getPath('userData'), LEGACY_SYNC_LOG_FILE_NAME)
 }
 
 /** 把消息里的凭据、URL 参数、绝对路径等敏感片段打码（写入端已注意，这里兜底） */
@@ -138,6 +170,8 @@ function normalizeEntry(item: unknown): SyncLogEntry | null {
   if (taskName) entry.taskName = taskName
   const nickname = sanitizeShortText(raw.userNickname)
   if (nickname) entry.userNickname = nickname
+  const targetName = sanitizeShortText(raw.targetName)
+  if (targetName) entry.targetName = targetName
   if (
     raw.source === 'manual' ||
     raw.source === 'schedule' ||
@@ -151,46 +185,182 @@ function normalizeEntry(item: unknown): SyncLogEntry | null {
   return entry
 }
 
+function parseLogFile(file: string): SyncLogEntry[] | null {
+  try {
+    const raw = readFileSync(file, 'utf8')
+    const parsed: unknown = JSON.parse(raw)
+    if (!Array.isArray(parsed)) return null
+    return parsed
+      .map((item) => normalizeEntry(item))
+      .filter((item): item is SyncLogEntry => item !== null)
+  } catch {
+    return null
+  }
+}
+
+function registerExitHook(): void {
+  if (exitHookRegistered) return
+  exitHookRegistered = true
+  try {
+    if (typeof app.on === 'function') {
+      app.on('will-quit', () => {
+        closed = true
+        flushSyncLogsNow()
+      })
+    }
+  } catch {
+    // 没有 app 事件的运行环境忽略退出钩子
+  }
+  try {
+    // 进程退出前最后同步写一次：迟到的异步写盘若覆盖了最终快照，这里再校正
+    process.on('exit', () => {
+      closed = true
+      if (dirty || pendingFlush) flushSyncLogsNow()
+    })
+  } catch {
+    // 忽略
+  }
+}
+
 function ensureLoaded(): void {
   if (loaded) return
   loaded = true
+  registerExitHook()
+  // 统一文件一旦存在就以它为准：即使被清空或损坏，也不回灌旧文件，避免重启后重复导入
+  let currentFileExists = false
   try {
-    const raw = readFileSync(getLogFilePath(), 'utf8')
-    const parsed: unknown = JSON.parse(raw)
-    if (!Array.isArray(parsed)) return
-    const normalized = parsed
-      .map((item) => normalizeEntry(item))
-      .filter((item): item is SyncLogEntry => item !== null)
-    entries = normalized.slice(-MAX_SYNC_LOGS)
+    currentFileExists = existsSync(getLogFilePath())
   } catch {
-    // 首次启动或文件损坏：按空日志处理，不阻塞主流程
+    currentFileExists = false
+  }
+  if (currentFileExists) {
+    const current = parseLogFile(getLogFilePath())
+    entries = current ? current.slice(-MAX_SYNC_LOGS) : []
+    return
+  }
+  // 首次升级：兼容读取旧版独立 sync-logs.json，一次性迁移到统一文件后不再读它
+  const legacy = parseLogFile(getLegacyLogFilePath())
+  if (legacy && legacy.length > 0) {
+    entries = legacy.slice(-MAX_SYNC_LOGS)
+    writeSnapshotSync()
+  } else {
     entries = []
   }
 }
 
-function persist(): void {
+/** 同步写盘（迁移与退出收尾用）：原子替换，并把在途的旧异步写作废 */
+function writeSnapshotSync(): boolean {
   try {
     const file = getLogFilePath()
     mkdirSync(dirname(file), { recursive: true })
-    const tmp = `${file}.tmp`
+    const tmp = `${file}.${writeEpoch}.sync.tmp`
     writeFileSync(tmp, JSON.stringify(entries), 'utf8')
     renameSync(tmp, file)
+    dirty = false
+    return true
   } catch (error) {
     console.error('[SyncLog] 写入日志失败:', (error as Error).message)
+    return false
   }
+}
+
+/** 同步收尾：退出时把当前快照立即写入磁盘，并让在途的旧异步写失效 */
+export function flushSyncLogsNow(): void {
+  if (flushTimer) {
+    clearTimeout(flushTimer)
+    flushTimer = null
+  }
+  writeEpoch += 1
+  writeSnapshotSync()
+}
+
+function scheduleFlush(): void {
+  dirty = true
+  if (closed || flushTimer || pendingFlush) return
+  flushTimer = setTimeout(() => {
+    flushTimer = null
+    void runAsyncFlush()
+  }, SYNC_LOG_FLUSH_DELAY_MS)
+}
+
+async function runAsyncFlush(): Promise<void> {
+  if (!dirty || closed) return
+  const epoch = ++writeEpoch
+  dirty = false
+  const body = JSON.stringify(entries)
+  const file = getLogFilePath()
+  const tmp = `${file}.${epoch}.${process.pid}.tmp`
+  let task: Promise<void> | null = null
+  task = (async () => {
+    try {
+      await mkdir(dirname(file), { recursive: true })
+      await writeFile(tmp, body, 'utf8')
+      if (epoch !== writeEpoch || closed) {
+        await unlink(tmp).catch(() => {})
+        return
+      }
+      await rename(tmp, file)
+      if (epoch !== writeEpoch) {
+        dirty = true
+        // 退出时同步收尾之后，迟到的旧异步写盘不能把最新快照盖回去
+        if (closed) writeSnapshotSync()
+      }
+    } catch (error) {
+      console.error('[SyncLog] 写入日志失败:', (error as Error).message)
+      if (epoch === writeEpoch) dirty = true
+      await unlink(tmp).catch(() => {})
+    } finally {
+      if (task && pendingFlush === task) pendingFlush = null
+      if (dirty && !closed) scheduleFlush()
+    }
+  })()
+  pendingFlush = task
+  await task
+}
+
+/** 立即异步刷盘（合并当前内存快照）；与在途写盘串行，避免旧快照覆盖新快照 */
+export async function flushSyncLogs(): Promise<void> {
+  if (flushTimer) {
+    clearTimeout(flushTimer)
+    flushTimer = null
+  }
+  dirty = true
+  while (pendingFlush) {
+    await pendingFlush.catch(() => {})
+  }
+  if (closed) return
+  await runAsyncFlush()
+}
+
+/** 把统一条目映射成原版 SchedulerLog 视图 */
+export function toSchedulerLog(entry: SyncLogEntry): SchedulerLog {
+  const log: SchedulerLog = {
+    id: entry.id,
+    timestamp: entry.timestamp,
+    level: entry.level === 'error' ? 'error' : entry.level === 'warn' ? 'warn' : 'info',
+    message: entry.message,
+    type: entry.scope
+  }
+  const targetName = entry.taskName ?? entry.userNickname ?? entry.targetName
+  if (targetName) log.targetName = targetName
+  return log
 }
 
 function broadcast(entry: SyncLogEntry): void {
   try {
+    const schedulerLog = toSchedulerLog(entry)
     for (const win of BrowserWindow.getAllWindows()) {
-      if (!win.isDestroyed()) win.webContents.send('syncLog:new', entry)
+      if (win.isDestroyed()) continue
+      // 每个页面只订阅自己的通道：任务页听 syncLog:new，/logs 与仪表盘听 scheduler:log
+      win.webContents.send('syncLog:new', entry)
+      win.webContents.send('scheduler:log', schedulerLog)
     }
   } catch (error) {
     console.error('[SyncLog] 广播日志失败:', (error as Error).message)
   }
 }
 
-/** 写入一条同步日志：统一脱敏、截断、限量落盘并广播给渲染层，不向外抛异常 */
+/** 写入一条同步日志：统一脱敏、截断、限量，批量异步落盘并广播，不向外抛异常 */
 export function emitSyncLog(input: SyncLogInput): SyncLogEntry {
   ensureLoaded()
   const now = Date.now()
@@ -217,6 +387,8 @@ export function emitSyncLog(input: SyncLogInput): SyncLogEntry {
   if (taskName) entry.taskName = taskName
   const nickname = sanitizeShortText(input.userNickname)
   if (nickname) entry.userNickname = nickname
+  const targetName = sanitizeShortText(input.targetName)
+  if (targetName) entry.targetName = targetName
   if (input.source) entry.source = input.source
   const counts = sanitizeCounts(input.counts)
   if (counts) entry.counts = counts
@@ -225,7 +397,7 @@ export function emitSyncLog(input: SyncLogInput): SyncLogEntry {
   if (entries.length > MAX_SYNC_LOGS) {
     entries = entries.slice(-MAX_SYNC_LOGS)
   }
-  persist()
+  scheduleFlush()
   broadcast(entry)
   return { ...entry }
 }
@@ -248,9 +420,44 @@ export function getSyncLogs(filter: SyncLogFilter = {}): SyncLogEntry[] {
   return result.slice(-limit).map((entry) => ({ ...entry }))
 }
 
+/** 原版 scheduler:getLogs 的视图：读取统一日志源，按最新在前返回 */
+export function getSchedulerLogs(): SchedulerLog[] {
+  ensureLoaded()
+  return entries
+    .slice()
+    .reverse()
+    .map((entry) => toSchedulerLog(entry))
+}
+
+/** 清空统一日志源（/logs 的「清空日志」与任务页共享同一份记录） */
+export function clearSyncLogs(): void {
+  ensureLoaded()
+  entries = []
+  writeEpoch += 1
+  if (flushTimer) {
+    clearTimeout(flushTimer)
+    flushTimer = null
+  }
+  dirty = true
+  if (!closed) scheduleFlush()
+}
+
+/** 原版 scheduler:clearLogs：清空统一日志源 */
+export function clearSchedulerLogs(): void {
+  clearSyncLogs()
+}
+
 /** 仅供测试：清空内存缓存并重新从磁盘加载 */
 export function resetSyncLogStoreForTests(): void {
+  if (flushTimer) {
+    clearTimeout(flushTimer)
+    flushTimer = null
+  }
+  writeEpoch += 1
   entries = []
   loaded = false
   idSeq = 0
+  dirty = false
+  closed = false
+  pendingFlush = null
 }

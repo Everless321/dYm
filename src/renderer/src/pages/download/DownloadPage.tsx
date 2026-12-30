@@ -69,7 +69,8 @@ const logStageLabels: Record<string, string> = {
   'sync-download': '下载进度',
   'sync-done': '同步完成',
   'sync-failed': '同步失败',
-  'sync-cancelled': '同步取消'
+  'sync-cancelled': '同步取消',
+  scheduler: '定时调度'
 }
 
 function formatLogTime(timestamp: number): string {
@@ -164,7 +165,10 @@ export default function DownloadPage() {
         toast.error(`加载最近日志失败: ${(error as Error).message}`)
       })
     const offLog = window.api.syncLog.onLog((entry) => {
-      setLogs((prev) => [...prev, entry].slice(-LOG_DISPLAY_LIMIT))
+      setLogs((prev) => {
+        if (prev.some((log) => log.id === entry.id)) return prev
+        return [...prev, entry].slice(-LOG_DISPLAY_LIMIT)
+      })
     })
     const offProgress = window.api.download.onProgress((progress) => {
       const nextStatus =
