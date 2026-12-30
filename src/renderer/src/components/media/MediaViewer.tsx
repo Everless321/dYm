@@ -11,6 +11,7 @@ import {
   FolderOpen,
   Images,
   Maximize,
+  Minimize,
   Pause,
   Play,
   Plus,
@@ -95,20 +96,21 @@ export function MediaViewer({
   const [rateMenuOpen, setRateMenuOpen] = useState(false)
   const [loop, setLoop] = useState(false)
   const [boosted, setBoosted] = useState(false)
+  const [isFullscreen, setIsFullscreen] = useState(false)
+  const [chromeHidden, setChromeHidden] = useState(false)
 
   const audioRef = useRef<HTMLAudioElement | null>(null)
   const autoTimerRef = useRef<ReturnType<typeof setInterval> | null>(null)
   const videoRef = useRef<HTMLVideoElement | null>(null)
   const progressRef = useRef<HTMLDivElement | null>(null)
+  const stageRef = useRef<HTMLDivElement | null>(null)
   const holdTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const lastFsExitAtRef = useRef(0)
   const spaceHeldRef = useRef(false)
   const seekingRef = useRef(false)
   const volumeDragRef = useRef(false)
   // 快速切换作品时，旧请求可能晚于新请求返回，用序号丢弃过期结果
   const mediaRequestSeq = useRef(0)
-  const cardRef = useRef<HTMLDivElement | null>(null)
-  const [isFullscreen, setIsFullscreen] = useState(false)
-  const [chromeHidden, setChromeHidden] = useState(false)
   const chromeRef = useRef<PlayerChromeController | null>(null)
   if (!chromeRef.current) {
     chromeRef.current = createPlayerChromeController({
@@ -194,11 +196,12 @@ export function MediaViewer({
     }
   }, [media])
 
-  // 全屏目标改为整张播放器卡片（含顶栏、控制条与详情面板），不是只剩舞台
+  // 全屏目标为左侧播放器（含顶栏、切集按钮与控制条），侧栏不进入全屏
   useEffect(() => {
     const onFullscreenChange = (): void => {
-      const active = !!cardRef.current && document.fullscreenElement === cardRef.current
+      const active = Boolean(stageRef.current && document.fullscreenElement === stageRef.current)
       setIsFullscreen(active)
+      if (!active) lastFsExitAtRef.current = Date.now()
       if (active) chromeRef.current?.enterFullscreen()
       else chromeRef.current?.exitFullscreen()
     }
@@ -230,10 +233,15 @@ export function MediaViewer({
 
   useEffect(() => {
     if (open) return
-    if (cardRef.current && document.fullscreenElement === cardRef.current)
+    if (stageRef.current && document.fullscreenElement === stageRef.current)
       void document.exitFullscreen()
     chromeRef.current?.exitFullscreen()
   }, [open])
+
+  useEffect(() => {
+    if (!isFullscreen) return
+    chromeRef.current?.pointerMove()
+  }, [isFullscreen, post?.id])
 
   // 相关推荐算法：多样化推荐（同标签优先，但保证作者多样性）
   const recommendations = useMemo(() => {
@@ -364,14 +372,19 @@ export function MediaViewer({
     else v.pause()
   }, [])
 
-  /** Esc 关闭；←/→ 切上/下一个作品；Space 播放暂停，长按 2 倍速 */
+  /** Esc 退出全屏或关闭；←/→ 切上/下一个作品；Space 播放暂停，长按 2 倍速 */
   useEffect(() => {
     if (!open) return
     const onKeyDown = (e: KeyboardEvent): void => {
       if (isTypingTarget(e.target)) return
       if (e.key === 'Escape') {
-        // 浏览器会退出全屏；这里不再连带关闭播放器
-        if (document.fullscreenElement) return
+        if (document.fullscreenElement) {
+          void document.exitFullscreen()
+          return
+        }
+        if (Date.now() - lastFsExitAtRef.current < 300) {
+          return
+        }
         onOpenChange(false)
         return
       }
@@ -459,10 +472,10 @@ export function MediaViewer({
   }
 
   const toggleFullscreen = (): void => {
-    const card = cardRef.current
-    if (!card) return
+    const stage = stageRef.current
+    if (!stage) return
     if (document.fullscreenElement) void document.exitFullscreen()
-    else void card.requestFullscreen()
+    else void stage.requestFullscreen()
   }
 
   const title = post?.desc || post?.caption || '无标题'
@@ -522,18 +535,26 @@ export function MediaViewer({
       onClick={() => onOpenChange(false)}
     >
       <div
-        ref={cardRef}
         data-player-card="true"
         style={{ cursor: chromeOverlay ? 'none' : undefined }}
         className={`flex h-full w-full overflow-hidden bg-white shadow-xl ${isFullscreen ? '' : 'rounded-[14px]'}`}
         onClick={(e) => e.stopPropagation()}
       >
         {/* 左侧播放器 */}
-        <div className="relative flex min-w-0 flex-1 flex-col bg-[#0E0E11]">
+        <div
+          ref={stageRef}
+          className={`relative flex min-w-0 flex-1 flex-col bg-[#0E0E11] ${
+            isFullscreen && chromeHidden ? 'cursor-none' : ''
+          }`}
+        >
           {/* PlayerTop */}
           <div
             data-player-chrome="top"
-            className={`flex shrink-0 items-center gap-2.5 px-[18px] py-[14px] transition-opacity duration-200 ${isFullscreen ? 'absolute inset-x-0 top-0 z-20 bg-gradient-to-b from-black/80 to-transparent' : ''} ${chromeFade}`}
+            className={`flex shrink-0 items-center gap-2.5 px-[18px] py-[14px] ${
+              isFullscreen
+                ? `absolute inset-x-0 top-0 z-20 bg-gradient-to-b from-black/75 via-black/40 to-transparent pb-6 transition-opacity duration-200 ${chromeFade}`
+                : ''
+            }`}
           >
             <span className="flex h-[22px] items-center gap-1 rounded-[5px] bg-white/10 px-[7px] text-[11px] font-medium text-white">
               {isImages ? <Images size={11} /> : <Play size={11} />}
@@ -567,13 +588,15 @@ export function MediaViewer({
             </button>
             <button
               type="button"
-              onClick={() => onOpenChange(false)}
+              onClick={() => (isFullscreen ? toggleFullscreen() : onOpenChange(false))}
               className="flex items-center gap-1.5"
             >
               <kbd className="flex h-5 items-center rounded border border-white/20 px-1.5 text-[10px] text-white/70">
                 Esc
               </kbd>
-              <span className="text-[11px] text-white/50">关闭</span>
+              <span className="text-[11px] text-white/50">
+                {isFullscreen ? '退出全屏' : '关闭'}
+              </span>
             </button>
           </div>
 
@@ -763,7 +786,11 @@ export function MediaViewer({
           {isVideo && (
             <div
               data-player-chrome="controls"
-              className={`@container flex shrink-0 flex-col gap-2 px-5 pb-3.5 pt-1.5 transition-opacity duration-200 ${isFullscreen ? 'absolute inset-x-0 bottom-0 z-20 bg-gradient-to-t from-black/90 to-black/30' : ''} ${chromeFade}`}
+              className={`@container flex shrink-0 flex-col gap-2 px-5 pb-3.5 pt-1.5 ${
+                isFullscreen
+                  ? `absolute inset-x-0 bottom-0 z-20 bg-gradient-to-t from-black/85 via-black/50 to-transparent pt-10 transition-opacity duration-200 ${chromeFade}`
+                  : ''
+              }`}
             >
               {/* 进度条 */}
               <div
@@ -934,19 +961,15 @@ export function MediaViewer({
                   className="text-white/70 transition-colors hover:text-white"
                   title={isFullscreen ? '退出全屏' : '全屏'}
                 >
-                  <Maximize size={16} />
+                  {isFullscreen ? <Minimize size={16} /> : <Maximize size={16} />}
                 </button>
               </div>
             </div>
           )}
         </div>
 
-        {/* 右侧信息面板：全屏时彻底移除，不保留占位，退出全屏后恢复 */}
-        {!isFullscreen && (
-        <div
-          data-player-chrome="panel"
-          className="flex w-[320px] shrink-0 flex-col bg-white transition-opacity duration-200 xl:w-[380px]"
-        >
+        {/* 右侧信息面板 */}
+        <div className="flex w-[320px] shrink-0 flex-col bg-white xl:w-[380px]">
           <div className="flex shrink-0 items-center gap-1.5 whitespace-nowrap border-b border-[var(--border)] py-3 pl-[18px] pr-3">
             <span className="text-[13px] font-semibold text-[var(--text-primary)]">播放详情</span>
             <span className="flex-1 font-mono text-[11px] text-[var(--text-tertiary)]">
@@ -1236,7 +1259,6 @@ export function MediaViewer({
             </div>
           </div>
         </div>
-        )}
       </div>
     </div>,
     overlayRoot ?? document.body
