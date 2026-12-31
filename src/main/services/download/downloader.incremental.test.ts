@@ -90,9 +90,20 @@ const TASK_ID = 7
 
 function page(
   ids: string[],
-  options: { hasMore?: boolean; statusCode?: number | null; pinned?: boolean[] } = {}
-) {
+  options: {
+    hasMore?: boolean
+    statusCode?: number | null
+    pinned?: boolean[]
+    prohibited?: string[]
+  } = {}
+): {
+  statusCode: number | null
+  hasMore: boolean
+  toAwemeDataList: () => Record<string, unknown>[]
+  toRaw: () => { aweme_list: { aweme_id: string; is_top: number }[] }
+} {
   const pinned = options.pinned ?? []
+  const prohibited = new Set(options.prohibited ?? [])
   return {
     statusCode: options.statusCode === undefined ? 0 : options.statusCode,
     hasMore: options.hasMore === true,
@@ -104,7 +115,8 @@ function page(
         caption: '',
         desc: '',
         descRaw: '',
-        createTime: '2026-01-01'
+        createTime: '2026-01-01',
+        ...(prohibited.has(id) ? { isProhibited: true } : {})
       })),
     toRaw: () => ({
       aweme_list: ids.map((id, i) => ({ aweme_id: id, is_top: pinned[i] === true ? 1 : 0 }))
@@ -268,9 +280,82 @@ describe('startDownloadTask 抖音增量', () => {
     expect(result).toMatchObject({ status: 'completed', downloaded: 0 })
     expect(anchorsOf(`task:${TASK_ID}`)).toEqual(['a', 'b'])
   })
+
+  it('抖音 isProhibited 作品记告警跳过、不计失败，并正常推进任务锚点', async () => {
+    seedAnchors(['a', 'b'], `task:${TASK_ID}`)
+    state.posts.set('a', { aweme_id: 'a' })
+    state.posts.set('b', { aweme_id: 'b' })
+    state.pages = [page(['n1', 'bad1', 'a', 'b'], { hasMore: true, prohibited: ['bad1'] })]
+    const result = await startDownloadTask(TASK_ID)
+    expect(result).toMatchObject({ status: 'completed', downloaded: 1 })
+    expect(state.posts.has('n1')).toBe(true)
+    expect(state.posts.has('bad1')).toBe(false)
+    expect(anchorsOf(`task:${TASK_ID}`)).toEqual(['n1', 'bad1', 'a', 'b'])
+    expect(state.emitSyncLog).toHaveBeenCalledWith(
+      expect.objectContaining({
+        scope: 'task',
+        level: 'warn',
+        stage: 'task-user-unavailable'
+      })
+    )
+    expect(state.emitSyncLog).toHaveBeenCalledWith(
+      expect.objectContaining({
+        stage: 'task-done',
+        counts: expect.objectContaining({ success: 1, failed: 0 })
+      })
+    )
+  })
 })
 
 describe('startDownloadTask 平台任务透传 fullSync/scope', () => {
+  it('bilibili 永久失效稿件不计入任务失败数并记录告警', async () => {
+    state.tasks.set(9, {
+      id: 9,
+      name: 'B站任务',
+      concurrency: 1,
+      users: [makeUser({ id: 2, platform: 'bilibili', sec_uid: 'bili_1', nickname: 'UP主' })]
+    })
+    state.downloadBilibiliCreator.mockImplementation(async (_user, hooks) => {
+      hooks.onProgress?.({
+        current: 2,
+        total: 2,
+        downloaded: 1,
+        skipped: 0,
+        message: '已完成 2/2'
+      })
+      return {
+        downloaded: 1,
+        skipped: 0,
+        locked: 0,
+        aborted: false,
+        unavailable: 1,
+        unavailableItems: [{ id: 'BV1gone', reason: 'B站接口业务码 -404：啥都木有' }]
+      }
+    })
+    const result = await startDownloadTask(9, { source: 'manual' })
+    expect(result).toMatchObject({ status: 'completed', downloaded: 1 })
+    expect(state.emitSyncLog).toHaveBeenCalledWith(
+      expect.objectContaining({
+        scope: 'task',
+        level: 'warn',
+        stage: 'task-user-unavailable'
+      })
+    )
+    expect(state.emitSyncLog).toHaveBeenCalledWith(
+      expect.objectContaining({
+        stage: 'task-user-done',
+        level: 'warn',
+        counts: { success: 1, failed: 0, skipped: 0 }
+      })
+    )
+    expect(state.emitSyncLog).toHaveBeenCalledWith(
+      expect.objectContaining({
+        stage: 'task-done',
+        level: 'success',
+        counts: { success: 1, failed: 0, skipped: 0 }
+      })
+    )
+  })
   it('bilibili/kuaishou 任务用户均透传 fullSync 与 scope=task:<id>', async () => {
     state.tasks.set(8, {
       id: 8,

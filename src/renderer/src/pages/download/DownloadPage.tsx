@@ -61,6 +61,7 @@ const logStageLabels: Record<string, string> = {
   'task-user-done': '用户完成',
   'task-user-cancelled': '用户取消',
   'task-user-failed': '用户失败',
+  'task-user-unavailable': '永久失效',
   'task-done': '任务完成',
   'task-failed': '任务失败',
   'task-cancelled': '任务取消',
@@ -70,6 +71,7 @@ const logStageLabels: Record<string, string> = {
   'sync-done': '同步完成',
   'sync-failed': '同步失败',
   'sync-cancelled': '同步取消',
+  'sync-unavailable': '永久失效',
   scheduler: '定时调度'
 }
 

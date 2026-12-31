@@ -109,6 +109,17 @@ function formatFolderName(awemeId: string): string {
   return awemeId
 }
 
+/** polydl 明确暴露的不可用标记才判永久失效，不看错误文案（与 syncer.ts 保持一致） */
+function douyinUnavailableReason(data: {
+  isProhibited?: boolean | number | string
+}): string | null {
+  const prohibited = data.isProhibited
+  if (prohibited === true || prohibited === 1 || prohibited === '1') {
+    return '作品被平台标记为禁止（isProhibited）'
+  }
+  return null
+}
+
 export async function startDownloadTask(
   taskId: number,
   options: { source?: DownloadSource; fullSync?: boolean } = {}
@@ -480,19 +491,33 @@ async function downloadUserVideos(
         })
       }
     })
-    // 锁定（充电专属/付费试看）不算失败；未取消时 pending 总数 = 成功 + 锁定 + 失败
+    // 锁定（充电专属/付费试看）与平台确证永久不可用稿件不算下载失败
+    const unavailable = outcome.unavailable ?? 0
+    const unavailableItems = outcome.unavailableItems ?? []
     const failed = outcome.aborted
       ? 0
-      : Math.max(0, lastProgress.total - outcome.downloaded - outcome.locked)
+      : Math.max(0, lastProgress.total - outcome.downloaded - outcome.locked - unavailable)
     const counts: UserDownloadOutcome = {
       downloaded: outcome.downloaded,
       skipped: outcome.skipped + outcome.locked,
       failed
     }
+    if (unavailable > 0) {
+      const detail = unavailableItems
+        .slice(0, 10)
+        .map((item) => `${item.id}（${item.reason}）`)
+        .join('、')
+      logUser(
+        'warn',
+        'task-user-unavailable',
+        `用户 ${user.nickname} 发现 ${unavailable} 个作品永久失效，已记录并跳过：${detail}${unavailableItems.length > 10 ? ' 等' : ''}`
+      )
+    }
+    const unavailableNote = unavailable > 0 ? `，永久失效 ${unavailable} 个` : ''
     logUser(
-      outcome.aborted ? 'warn' : failed > 0 ? 'warn' : 'success',
+      outcome.aborted || failed > 0 || unavailable > 0 ? 'warn' : 'success',
       outcome.aborted ? 'task-user-cancelled' : 'task-user-done',
-      `用户 ${user.nickname} ${outcome.aborted ? '已取消' : '完成'}：成功 ${outcome.downloaded} 个，失败 ${failed} 个，跳过 ${outcome.skipped + outcome.locked} 个`,
+      `用户 ${user.nickname} ${outcome.aborted ? '已取消' : '完成'}：成功 ${outcome.downloaded} 个，失败 ${failed} 个，跳过 ${outcome.skipped + outcome.locked} 个${unavailableNote}`,
       counts
     )
     return counts
@@ -550,9 +575,12 @@ async function downloadUserVideos(
         createTime?: string
         musicStatus?: number
         musicPlayUrl?: string
+        /** polydl 从作品状态返回的结构化标记；用于确认作品是否已永久不可用 */
+        isProhibited?: boolean
       }
     }
     const videosToDownload: VideoToDownload[] = []
+    const unavailableItems: { id: string; reason: string }[] = []
     // 共享计划：翻到的作品列表整体上传到共享池
     const listed: Parameters<typeof sharePostList>[1] = []
 
@@ -616,6 +644,16 @@ async function downloadUserVideos(
           continue
         }
 
+        // 只认 polydl 暴露的结构化永久状态；CDN 404/超时/校验失败仍按失败阻断锚点
+        const unavailableReason = douyinUnavailableReason(awemeData)
+        if (unavailableReason) {
+          unavailableItems.push({ id: awemeId, reason: unavailableReason })
+          console.warn(
+            `[Downloader] 作品已永久不可用，记录警告并跳过 ${awemeId}：${unavailableReason}`
+          )
+          continue
+        }
+
         videosToDownload.push({ awemeId, awemeData })
 
         // 检查是否达到最大数量
@@ -653,6 +691,18 @@ async function downloadUserVideos(
       sharePostList(user.sec_uid, listed, platformEndOfList && maxDownloadCount === 0)
     }
 
+    if (unavailableItems.length > 0) {
+      const detail = unavailableItems
+        .slice(0, 10)
+        .map((item) => `${item.id}（${item.reason}）`)
+        .join('、')
+      logUser(
+        'warn',
+        'task-user-unavailable',
+        `用户 ${user.nickname} 发现 ${unavailableItems.length} 个作品永久失效，已记录并跳过：${detail}${unavailableItems.length > 10 ? ' 等' : ''}`
+      )
+    }
+
     if (videosToDownload.length === 0) {
       // 仅当无失败/取消/截断且已到自然末尾或历史边界时才会写盘，其余由 scan 内部拒绝
       if (!taskState?.abort) scan.commit()
@@ -667,10 +717,12 @@ async function downloadUserVideos(
         message: `${user.nickname} 无新作品需要下载，跳过 ${skippedCount} 个已下载`,
         downloadedPosts: historicalDownloads
       })
+      const unavailableNote =
+        unavailableItems.length > 0 ? `，永久失效 ${unavailableItems.length} 个` : ''
       logUser(
-        'info',
+        unavailableItems.length > 0 ? 'warn' : 'info',
         'task-user-done',
-        `用户 ${user.nickname} 无新作品，跳过 ${skippedCount} 个已下载`,
+        `用户 ${user.nickname} 无新作品，跳过 ${skippedCount} 个已下载${unavailableNote}`,
         { downloaded: 0, skipped: skippedCount, failed: 0 }
       )
       return { downloaded: 0, skipped: skippedCount, failed: 0 }
