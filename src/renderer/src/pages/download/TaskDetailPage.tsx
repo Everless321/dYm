@@ -16,7 +16,8 @@ import {
   Play,
   RotateCw,
   Square,
-  Zap
+  Zap,
+  RotateCcw
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Avatar, AvatarFallback, AvatarImage } from '@/components/ui/avatar'
@@ -138,11 +139,11 @@ export default function TaskDetailPage() {
     }
   }
 
-  const handleStartDownload = async () => {
+  const handleStartDownload = async (fullSync = false) => {
     if (!task) return
     try {
       setIsRunning(true)
-      await window.api.download.start(task.id)
+      await window.api.download.start(task.id, { fullSync })
     } catch (error) {
       setIsRunning(false)
       toast.error((error as Error).message)
@@ -213,22 +214,32 @@ export default function TaskDetailPage() {
                 停止下载
               </Button>
             ) : (
-              <Button
-                onClick={handleStartDownload}
-                className="bg-[#0A84FF] hover:bg-[#0A84FF]/90 text-white"
-              >
-                {task.status === 'failed' ? (
-                  <>
-                    <RotateCw className="h-4 w-4 mr-2" />
-                    重试下载
-                  </>
-                ) : (
-                  <>
-                    <Play className="h-4 w-4 mr-2" />
-                    开始下载
-                  </>
-                )}
-              </Button>
+              <>
+                <Button
+                  onClick={() => void handleStartDownload(false)}
+                  className="bg-[#0A84FF] hover:bg-[#0A84FF]/90 text-white"
+                >
+                  {task.status === 'failed' ? (
+                    <>
+                      <RotateCw className="h-4 w-4 mr-2" />
+                      重试下载
+                    </>
+                  ) : (
+                    <>
+                      <Play className="h-4 w-4 mr-2" />
+                      开始下载
+                    </>
+                  )}
+                </Button>
+                <Button
+                  variant="outline"
+                  onClick={() => void handleStartDownload(true)}
+                  title="忽略增量边界，完整重扫任务内创作者（仍受原筛选与下载上限约束）"
+                >
+                  <RotateCcw className="h-4 w-4 mr-2" />
+                  全量下载
+                </Button>
+              </>
             )}
           </>
         }

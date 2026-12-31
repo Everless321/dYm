@@ -27,6 +27,15 @@ import {
 } from 'lucide-react'
 import { getAvatarUrl, getMergedTags, toMediaSrc } from '@/lib/utils'
 import { formatBytes, formatCompactNumber, formatMillisTime, formatPostDate } from '@/lib/format'
+import { createPlayerChromeController, type PlayerChromeController } from './player-chrome'
+import {
+  clampPlayerVolume,
+  createMediaPreferenceTracker,
+  loadPlayerVolumePreference,
+  savePlayerVolumePreference,
+  type MediaPreferenceTracker,
+  type PlayerVolumePreference
+} from './player-volume'
 
 interface MediaViewerProps {
   post: DbPost | null
@@ -43,8 +52,6 @@ interface MediaViewerProps {
 const IMAGE_AUTO_INTERVAL = 3000
 /** 长按空格多久进 2 倍速（与系统键盘重复延迟无关，用定时器判定） */
 const HOLD_DELAY = 250
-/** 全屏播放时无操作多久自动隐藏悬浮控制条 */
-const FS_CONTROLS_HIDE_DELAY = 2500
 const RATES = [0.5, 0.75, 1, 1.25, 1.5, 2]
 
 function fmtTime(sec: number): string {
@@ -72,7 +79,10 @@ export function MediaViewer({
   const [media, setMedia] = useState<MediaFiles | null>(null)
   const [loading, setLoading] = useState(false)
   const [currentIndex, setCurrentIndex] = useState(0)
-  const [isMuted, setIsMuted] = useState(false)
+  const [initialVolumePreference] = useState<PlayerVolumePreference>(() =>
+    loadPlayerVolumePreference()
+  )
+  const [isMuted, setIsMuted] = useState(initialVolumePreference.muted)
   const [recommendCovers, setRecommendCovers] = useState<Map<number, string>>(new Map())
   const [manualOverride, setManualOverride] = useState(false)
   const [creator, setCreator] = useState<DbUser | null>(null)
@@ -81,13 +91,13 @@ export function MediaViewer({
   const [currentTime, setCurrentTime] = useState(0)
   const [duration, setDuration] = useState(0)
   const [buffered, setBuffered] = useState(0)
-  const [volume, setVolume] = useState(1)
+  const [volume, setVolume] = useState(initialVolumePreference.volume)
   const [rate, setRate] = useState(1)
   const [rateMenuOpen, setRateMenuOpen] = useState(false)
   const [loop, setLoop] = useState(false)
   const [boosted, setBoosted] = useState(false)
   const [isFullscreen, setIsFullscreen] = useState(false)
-  const [fsControlsVisible, setFsControlsVisible] = useState(true)
+  const [chromeHidden, setChromeHidden] = useState(false)
 
   const audioRef = useRef<HTMLAudioElement | null>(null)
   const autoTimerRef = useRef<ReturnType<typeof setInterval> | null>(null)
@@ -95,14 +105,42 @@ export function MediaViewer({
   const progressRef = useRef<HTMLDivElement | null>(null)
   const stageRef = useRef<HTMLDivElement | null>(null)
   const holdTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
-  const fsHideTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
-  const controlsHoverRef = useRef(false)
   const lastFsExitAtRef = useRef(0)
   const spaceHeldRef = useRef(false)
   const seekingRef = useRef(false)
   const volumeDragRef = useRef(false)
   // 快速切换作品时，旧请求可能晚于新请求返回，用序号丢弃过期结果
   const mediaRequestSeq = useRef(0)
+  const chromeRef = useRef<PlayerChromeController | null>(null)
+  if (!chromeRef.current) {
+    chromeRef.current = createPlayerChromeController({
+      onHide: () => setChromeHidden(true),
+      onShow: () => setChromeHidden(false)
+    })
+  }
+
+  const volumePrefRef = useRef<PlayerVolumePreference>({ ...initialVolumePreference })
+  const volumeTrackerRef = useRef<MediaPreferenceTracker | null>(null)
+  if (!volumeTrackerRef.current) volumeTrackerRef.current = createMediaPreferenceTracker()
+
+  const commitAudioPreference = useCallback((next: PlayerVolumePreference): void => {
+    const normalized = { volume: clampPlayerVolume(next.volume), muted: next.muted === true }
+    volumePrefRef.current = normalized
+    savePlayerVolumePreference(normalized)
+    setVolume(normalized.volume)
+    setIsMuted(normalized.muted)
+  }, [])
+
+  // 新元素在挂载时同步应用已保存音量/静音，早于 autoplay 与播放 effect，避免瞬间爆音
+  const attachVideoRef = useCallback((el: HTMLVideoElement | null): void => {
+    videoRef.current = el
+    if (el) volumeTrackerRef.current?.apply(el, volumePrefRef.current)
+  }, [])
+
+  const attachAudioRef = useCallback((el: HTMLAudioElement | null): void => {
+    audioRef.current = el
+    if (el) volumeTrackerRef.current?.apply(el, volumePrefRef.current)
+  }, [])
 
   const loadMedia = useCallback(async (): Promise<void> => {
     if (!post) return
@@ -157,6 +195,53 @@ export function MediaViewer({
       audioRef.current.play().catch(() => {})
     }
   }, [media])
+
+  // 全屏目标为左侧播放器（含顶栏、切集按钮与控制条），侧栏不进入全屏
+  useEffect(() => {
+    const onFullscreenChange = (): void => {
+      const active = Boolean(stageRef.current && document.fullscreenElement === stageRef.current)
+      setIsFullscreen(active)
+      if (!active) lastFsExitAtRef.current = Date.now()
+      if (active) chromeRef.current?.enterFullscreen()
+      else chromeRef.current?.exitFullscreen()
+    }
+    document.addEventListener('fullscreenchange', onFullscreenChange)
+    const control = chromeRef.current
+    return () => {
+      document.removeEventListener('fullscreenchange', onFullscreenChange)
+      control?.dispose()
+    }
+  }, [])
+
+  useEffect(() => {
+    if (!open) return
+    const onPointerDown = (): void => chromeRef.current?.setBlocker('pointer', true)
+    const onPointerUp = (): void => chromeRef.current?.setBlocker('pointer', false)
+    window.addEventListener('pointerdown', onPointerDown, true)
+    window.addEventListener('pointerup', onPointerUp, true)
+    window.addEventListener('pointercancel', onPointerUp, true)
+    return () => {
+      window.removeEventListener('pointerdown', onPointerDown, true)
+      window.removeEventListener('pointerup', onPointerUp, true)
+      window.removeEventListener('pointercancel', onPointerUp, true)
+    }
+  }, [open])
+
+  useEffect(() => {
+    chromeRef.current?.setBlocker('menu', rateMenuOpen)
+  }, [rateMenuOpen])
+
+  useEffect(() => {
+    if (open) return
+    if (stageRef.current && document.fullscreenElement === stageRef.current)
+      void document.exitFullscreen()
+    chromeRef.current?.exitFullscreen()
+  }, [open])
+
+  useEffect(() => {
+    if (!isFullscreen) return
+    chromeRef.current?.pointerMove()
+  }, [isFullscreen, post?.id])
 
   // 相关推荐算法：多样化推荐（同标签优先，但保证作者多样性）
   const recommendations = useMemo(() => {
@@ -287,73 +372,6 @@ export function MediaViewer({
     else v.pause()
   }, [])
 
-  const scheduleFsControlsHide = useCallback((): void => {
-    if (fsHideTimerRef.current) {
-      clearTimeout(fsHideTimerRef.current)
-      fsHideTimerRef.current = null
-    }
-    if (
-      !isFullscreen ||
-      !isVideo ||
-      !playing ||
-      rateMenuOpen ||
-      controlsHoverRef.current ||
-      seekingRef.current ||
-      volumeDragRef.current
-    ) {
-      return
-    }
-    fsHideTimerRef.current = setTimeout(() => {
-      setFsControlsVisible(false)
-    }, FS_CONTROLS_HIDE_DELAY)
-  }, [isFullscreen, isVideo, playing, rateMenuOpen])
-
-  const revealFsControls = useCallback((): void => {
-    setFsControlsVisible(true)
-    scheduleFsControlsHide()
-  }, [scheduleFsControlsHide])
-
-  useEffect(() => {
-    const onFullscreenChange = (): void => {
-      const active = Boolean(stageRef.current && document.fullscreenElement === stageRef.current)
-      setIsFullscreen(active)
-      if (!active) {
-        lastFsExitAtRef.current = Date.now()
-        if (fsHideTimerRef.current) {
-          clearTimeout(fsHideTimerRef.current)
-          fsHideTimerRef.current = null
-        }
-        controlsHoverRef.current = false
-        setFsControlsVisible(true)
-      }
-    }
-    document.addEventListener('fullscreenchange', onFullscreenChange)
-    return () => {
-      document.removeEventListener('fullscreenchange', onFullscreenChange)
-      if (fsHideTimerRef.current) {
-        clearTimeout(fsHideTimerRef.current)
-        fsHideTimerRef.current = null
-      }
-    }
-  }, [])
-
-  useEffect(() => {
-    if (!open && stageRef.current && document.fullscreenElement === stageRef.current) {
-      void document.exitFullscreen()
-    }
-  }, [open])
-
-  useEffect(() => {
-    if (!isFullscreen) return
-    revealFsControls()
-    return () => {
-      if (fsHideTimerRef.current) {
-        clearTimeout(fsHideTimerRef.current)
-        fsHideTimerRef.current = null
-      }
-    }
-  }, [isFullscreen, post?.id, revealFsControls])
-
   /** Esc 退出全屏或关闭；←/→ 切上/下一个作品；Space 播放暂停，长按 2 倍速 */
   useEffect(() => {
     if (!open) return
@@ -448,8 +466,9 @@ export function MediaViewer({
     if (!v) return
     const rect = el.getBoundingClientRect()
     const ratio = Math.min(1, Math.max(0, (clientX - rect.left) / rect.width))
-    v.volume = ratio
-    v.muted = false
+    const next = { volume: ratio, muted: false }
+    volumeTrackerRef.current?.apply(v, next)
+    commitAudioPreference(next)
   }
 
   const toggleFullscreen = (): void => {
@@ -466,8 +485,11 @@ export function MediaViewer({
 
   useEffect(() => {
     setTitleExpanded(false)
+  }, [open, title])
+
+  useEffect(() => {
     const el = titleRef.current
-    if (!open || !el) return
+    if (!open || isFullscreen || !el) return
     const measure = (): void => setTitleClamped(el.scrollHeight > el.clientHeight + 1)
     const frame = requestAnimationFrame(measure)
     const observer = new ResizeObserver(measure)
@@ -476,7 +498,7 @@ export function MediaViewer({
       cancelAnimationFrame(frame)
       observer.disconnect()
     }
-  }, [open, title])
+  }, [open, title, isFullscreen])
 
   const tags = post ? getMergedTags(post) : []
   const typeLabel = post?.aweme_type === 68 ? '图集' : '视频'
@@ -494,52 +516,68 @@ export function MediaViewer({
   const playedPct = duration > 0 ? (currentTime / duration) * 100 : 0
   const bufferedPct = duration > 0 ? (buffered / duration) * 100 : 0
 
+  // Only an actively playing video may hide its fullscreen controls.
+  useEffect(() => {
+    chromeRef.current?.setBlocker('playback', isFullscreen && (!isVideo || !playing))
+  }, [isFullscreen, isVideo, playing, post?.id])
+
+  useEffect(() => {
+    const stage = stageRef.current
+    if (!stage || !isFullscreen) return
+    const controls = '[data-player-chrome]'
+    const updateHover = (target: EventTarget | null): void => {
+      const overControls = target instanceof Element && !!target.closest(controls)
+      chromeRef.current?.setBlocker('hover', overControls)
+    }
+    const enter = (event: MouseEvent): void => updateHover(event.target)
+    const leave = (event: MouseEvent): void => updateHover(event.relatedTarget)
+    updateHover(stage.querySelector(controls + ':hover'))
+    stage.addEventListener('mouseover', enter)
+    stage.addEventListener('mouseout', leave)
+    return () => {
+      stage.removeEventListener('mouseover', enter)
+      stage.removeEventListener('mouseout', leave)
+      chromeRef.current?.setBlocker('hover', false)
+    }
+  }, [isFullscreen, post?.id])
+
   if (!open) return null
 
   // 按原型只遮住主内容区，侧边栏保持可见；没有挂载点时退回全窗口
   const overlayRoot = document.querySelector<HTMLElement>('[data-overlay-root]')
   const showPostNav = postPosition >= 0 && allPosts.length > 1
+  const chromeFade = isFullscreen && chromeHidden ? 'invisible pointer-events-none opacity-0' : ''
+  const chromeOverlay = isFullscreen && chromeHidden
 
   return createPortal(
     <div
       className={`${overlayRoot ? 'absolute' : 'fixed'} inset-0 z-50 flex bg-[#0B0B0F]/70 p-5`}
+      data-player-root="true"
+      data-fullscreen={isFullscreen ? 'true' : 'false'}
+      data-chrome-hidden={chromeOverlay ? 'true' : 'false'}
+      style={{ padding: isFullscreen ? 0 : undefined, cursor: chromeOverlay ? 'none' : undefined }}
+      onPointerMove={() => chromeRef.current?.pointerMove()}
       onClick={() => onOpenChange(false)}
     >
       <div
-        className="flex h-full w-full overflow-hidden rounded-[14px] bg-white shadow-xl"
+        data-player-card="true"
+        style={{ cursor: chromeOverlay ? 'none' : undefined }}
+        className={`flex h-full w-full overflow-hidden bg-white shadow-xl ${isFullscreen ? '' : 'rounded-[14px]'}`}
         onClick={(e) => e.stopPropagation()}
       >
         {/* 左侧播放器 */}
         <div
           ref={stageRef}
-          onMouseMove={isFullscreen ? revealFsControls : undefined}
           className={`relative flex min-w-0 flex-1 flex-col bg-[#0E0E11] ${
-            isFullscreen && !fsControlsVisible ? 'cursor-none' : ''
+            isFullscreen && chromeHidden ? 'cursor-none' : ''
           }`}
         >
           {/* PlayerTop */}
           <div
-            onMouseEnter={
-              isFullscreen
-                ? () => {
-                    controlsHoverRef.current = true
-                    revealFsControls()
-                  }
-                : undefined
-            }
-            onMouseLeave={
-              isFullscreen
-                ? () => {
-                    controlsHoverRef.current = false
-                    scheduleFsControlsHide()
-                  }
-                : undefined
-            }
+            data-player-chrome="top"
             className={`flex shrink-0 items-center gap-2.5 px-[18px] py-[14px] ${
               isFullscreen
-                ? `absolute inset-x-0 top-0 z-20 bg-gradient-to-b from-black/75 via-black/40 to-transparent pb-6 transition-opacity duration-200 ${
-                    fsControlsVisible ? 'opacity-100' : 'pointer-events-none opacity-0'
-                  }`
+                ? `absolute inset-x-0 top-0 z-20 bg-gradient-to-b from-black/75 via-black/40 to-transparent pb-6 transition-opacity duration-200 ${chromeFade}`
                 : ''
             }`}
           >
@@ -628,22 +666,27 @@ export function MediaViewer({
                   {hasMultipleImages && (
                     <>
                       <button
-                        className={`absolute top-1/2 flex h-7 w-7 -translate-y-1/2 items-center justify-center rounded-full bg-black/55 text-white transition-colors hover:bg-black/75 ${
+                        data-player-chrome="images"
+                        className={`absolute top-1/2 flex h-7 w-7 -translate-y-1/2 items-center justify-center rounded-full bg-black/55 text-white transition-[color,background-color,opacity] hover:bg-black/75 ${
                           showPostNav ? 'left-[84px]' : 'left-4'
-                        }`}
+                        } ${chromeFade}`}
                         onClick={handlePrev}
                       >
                         <ChevronLeft className="h-4 w-4" />
                       </button>
                       <button
-                        className={`absolute top-1/2 flex h-7 w-7 -translate-y-1/2 items-center justify-center rounded-full bg-black/55 text-white transition-colors hover:bg-black/75 ${
+                        data-player-chrome="images"
+                        className={`absolute top-1/2 flex h-7 w-7 -translate-y-1/2 items-center justify-center rounded-full bg-black/55 text-white transition-[color,background-color,opacity] hover:bg-black/75 ${
                           showPostNav ? 'right-[84px]' : 'right-4'
-                        }`}
+                        } ${chromeFade}`}
                         onClick={handleNext}
                       >
                         <ChevronRight className="h-4 w-4" />
                       </button>
-                      <div className="absolute bottom-4 left-1/2 flex -translate-x-1/2 items-center gap-1">
+                      <div
+                        data-player-chrome="images"
+                        className={`absolute bottom-4 left-1/2 flex -translate-x-1/2 items-center gap-1 transition-opacity duration-200 ${chromeFade}`}
+                      >
                         {images.map((_, idx) => (
                           <button
                             key={idx}
@@ -657,19 +700,36 @@ export function MediaViewer({
                           />
                         ))}
                       </div>
-                      <div className="absolute bottom-9 left-1/2 flex h-[22px] -translate-x-1/2 items-center rounded-[11px] bg-black/50 px-[9px] text-[11px] font-medium text-white">
+                      <div
+                        data-player-chrome="images"
+                        className={`absolute bottom-9 left-1/2 flex h-[22px] -translate-x-1/2 items-center rounded-[11px] bg-black/50 px-[9px] text-[11px] font-medium text-white transition-opacity duration-200 ${chromeFade}`}
+                      >
                         第 {currentIndex + 1} / {images.length} 张
                       </div>
                     </>
                   )}
                   {media.music && (
                     <>
-                      <audio ref={audioRef} src={toMediaSrc(media.music)} loop muted={isMuted} />
+                      <audio
+                        ref={attachAudioRef}
+                        src={toMediaSrc(media.music)}
+                        loop
+                        muted={isMuted}
+                      />
                       <button
-                        className="absolute bottom-4 right-4 flex h-8 w-8 items-center justify-center rounded-full bg-black/50 text-white transition-colors hover:bg-black/70"
+                        data-player-chrome="images"
+                        data-player-audio="gallery-mute"
+                        title={isMuted ? '取消静音' : '静音'}
+                        className={`absolute bottom-4 right-4 flex h-8 w-8 items-center justify-center rounded-full bg-black/50 text-white transition-[color,background-color,opacity] hover:bg-black/70 ${chromeFade}`}
                         onClick={() => {
-                          setIsMuted(!isMuted)
-                          if (audioRef.current) audioRef.current.muted = !isMuted
+                          const next = {
+                            volume: volumePrefRef.current.volume,
+                            muted: !volumePrefRef.current.muted
+                          }
+                          if (audioRef.current) {
+                            volumeTrackerRef.current?.apply(audioRef.current, next)
+                          }
+                          commitAudioPreference(next)
                         }}
                       >
                         {isMuted ? (
@@ -683,13 +743,14 @@ export function MediaViewer({
                 </>
               ) : media.video ? (
                 <video
-                  ref={videoRef}
+                  ref={attachVideoRef}
                   key={media.video}
                   src={toMediaSrc(media.video)}
                   poster={media.cover ? toMediaSrc(media.cover) : undefined}
                   className="relative h-full max-w-full object-contain"
                   autoPlay
                   loop={loop}
+                  muted={isMuted}
                   playsInline
                   onPlay={() => setPlaying(true)}
                   onPause={() => setPlaying(false)}
@@ -701,8 +762,8 @@ export function MediaViewer({
                     if (v.buffered.length > 0) setBuffered(v.buffered.end(v.buffered.length - 1))
                   }}
                   onVolumeChange={(e) => {
-                    setVolume(e.currentTarget.volume)
-                    setIsMuted(e.currentTarget.muted)
+                    const changed = volumeTrackerRef.current?.readChange(e.currentTarget)
+                    if (changed) commitAudioPreference(changed)
                   }}
                   onClick={togglePlay}
                 />
@@ -720,30 +781,13 @@ export function MediaViewer({
             )}
             {/* 上/下一个作品大圆钮 */}
             {showPostNav && (
-              <>
+              <div
+                data-player-chrome="post-nav"
+                className={`pointer-events-none absolute inset-0 transition-opacity duration-200 ${chromeFade}`}
+              >
                 <button
                   onClick={() => selectAdjacentPost(-1)}
-                  onMouseEnter={
-                    isFullscreen
-                      ? () => {
-                          controlsHoverRef.current = true
-                          revealFsControls()
-                        }
-                      : undefined
-                  }
-                  onMouseLeave={
-                    isFullscreen
-                      ? () => {
-                          controlsHoverRef.current = false
-                          scheduleFsControlsHide()
-                        }
-                      : undefined
-                  }
-                  className={`absolute left-4 top-1/2 z-10 flex -translate-y-1/2 flex-col items-center gap-1.5 transition-opacity duration-200 ${
-                    isFullscreen && !fsControlsVisible
-                      ? 'pointer-events-none opacity-0'
-                      : 'opacity-100'
-                  }`}
+                  className="pointer-events-auto absolute left-4 top-1/2 z-10 flex -translate-y-1/2 flex-col items-center gap-1.5"
                 >
                   <span className="flex h-11 w-11 items-center justify-center rounded-full border border-white/15 bg-white/15 text-white transition-colors hover:bg-white/25">
                     <ChevronLeft size={20} />
@@ -752,61 +796,24 @@ export function MediaViewer({
                 </button>
                 <button
                   onClick={() => selectAdjacentPost(1)}
-                  onMouseEnter={
-                    isFullscreen
-                      ? () => {
-                          controlsHoverRef.current = true
-                          revealFsControls()
-                        }
-                      : undefined
-                  }
-                  onMouseLeave={
-                    isFullscreen
-                      ? () => {
-                          controlsHoverRef.current = false
-                          scheduleFsControlsHide()
-                        }
-                      : undefined
-                  }
-                  className={`absolute right-4 top-1/2 z-10 flex -translate-y-1/2 flex-col items-center gap-1.5 transition-opacity duration-200 ${
-                    isFullscreen && !fsControlsVisible
-                      ? 'pointer-events-none opacity-0'
-                      : 'opacity-100'
-                  }`}
+                  className="pointer-events-auto absolute right-4 top-1/2 z-10 flex -translate-y-1/2 flex-col items-center gap-1.5"
                 >
                   <span className="flex h-11 w-11 items-center justify-center rounded-full border border-white/15 bg-white/15 text-white transition-colors hover:bg-white/25">
                     <ChevronRight size={20} />
                   </span>
                   <span className="text-[11px] text-white/50">→</span>
                 </button>
-              </>
+              </div>
             )}
           </div>
 
           {/* Controls：仅视频有控制条；图集显示张数在 Stage 内 */}
           {isVideo && (
             <div
-              onMouseEnter={
-                isFullscreen
-                  ? () => {
-                      controlsHoverRef.current = true
-                      revealFsControls()
-                    }
-                  : undefined
-              }
-              onMouseLeave={
-                isFullscreen
-                  ? () => {
-                      controlsHoverRef.current = false
-                      scheduleFsControlsHide()
-                    }
-                  : undefined
-              }
+              data-player-chrome="controls"
               className={`@container flex shrink-0 flex-col gap-2 px-5 pb-3.5 pt-1.5 ${
                 isFullscreen
-                  ? `absolute inset-x-0 bottom-0 z-20 bg-gradient-to-t from-black/85 via-black/50 to-transparent pt-10 transition-opacity duration-200 ${
-                      fsControlsVisible ? 'opacity-100' : 'pointer-events-none opacity-0'
-                    }`
+                  ? `absolute inset-x-0 bottom-0 z-20 bg-gradient-to-t from-black/85 via-black/50 to-transparent pt-10 transition-opacity duration-200 ${chromeFade}`
                   : ''
               }`}
             >
@@ -816,6 +823,7 @@ export function MediaViewer({
                 className="relative flex h-3.5 cursor-pointer items-center"
                 onPointerDown={(e) => {
                   seekingRef.current = true
+                  chromeRef.current?.setBlocker('seek', true)
                   e.currentTarget.setPointerCapture(e.pointerId)
                   seekTo(e.clientX)
                 }}
@@ -824,7 +832,15 @@ export function MediaViewer({
                 }}
                 onPointerUp={() => {
                   seekingRef.current = false
-                  if (isFullscreen) scheduleFsControlsHide()
+                  chromeRef.current?.setBlocker('seek', false)
+                }}
+                onPointerCancel={() => {
+                  seekingRef.current = false
+                  chromeRef.current?.setBlocker('seek', false)
+                }}
+                onLostPointerCapture={() => {
+                  seekingRef.current = false
+                  chromeRef.current?.setBlocker('seek', false)
                 }}
               >
                 <div className="h-1 w-full rounded-sm bg-white/15" />
@@ -868,17 +884,25 @@ export function MediaViewer({
                 </span>
                 <span className="flex items-center gap-2">
                   <button
+                    data-player-audio="mute"
+                    title={isMuted ? '取消静音' : '静音'}
                     onClick={() => {
-                      if (videoRef.current) videoRef.current.muted = !videoRef.current.muted
+                      const v = videoRef.current
+                      if (!v) return
+                      const next = { volume: v.volume, muted: !v.muted }
+                      volumeTrackerRef.current?.apply(v, next)
+                      commitAudioPreference(next)
                     }}
                     className="text-white/80 transition-colors hover:text-white"
                   >
                     {isMuted || volume === 0 ? <VolumeX size={16} /> : <Volume2 size={16} />}
                   </button>
                   <div
+                    data-player-audio="volume"
                     className="relative hidden h-3 w-[72px] cursor-pointer items-center @min-[520px]:flex"
                     onPointerDown={(e) => {
                       volumeDragRef.current = true
+                      chromeRef.current?.setBlocker('volume', true)
                       e.currentTarget.setPointerCapture(e.pointerId)
                       setVolumeAt(e.clientX, e.currentTarget)
                     }}
@@ -887,7 +911,15 @@ export function MediaViewer({
                     }}
                     onPointerUp={() => {
                       volumeDragRef.current = false
-                      if (isFullscreen) scheduleFsControlsHide()
+                      chromeRef.current?.setBlocker('volume', false)
+                    }}
+                    onPointerCancel={() => {
+                      volumeDragRef.current = false
+                      chromeRef.current?.setBlocker('volume', false)
+                    }}
+                    onLostPointerCapture={() => {
+                      volumeDragRef.current = false
+                      chromeRef.current?.setBlocker('volume', false)
                     }}
                   >
                     <div className="h-1 w-full rounded-sm bg-white/20" />
@@ -910,6 +942,7 @@ export function MediaViewer({
                 </span>
                 <div className="relative shrink-0">
                   <button
+                    aria-label="播放倍速"
                     onClick={() => setRateMenuOpen((v) => !v)}
                     className="flex h-[26px] items-center gap-1 rounded-[5px] border border-white/30 bg-white/15 px-2"
                   >

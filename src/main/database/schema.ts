@@ -82,6 +82,10 @@ export function initDatabase(): void {
   ensureColumn(database, 'users', 'sync_cron', "TEXT DEFAULT ''")
   ensureColumn(database, 'users', 'last_sync_at', 'INTEGER')
   ensureColumn(database, 'users', 'sync_status', "TEXT DEFAULT 'idle'")
+  // 最近一次同步的结果快照：区分「失败 / 取消 / 零新增」，刷新或重启后仍保留
+  ensureColumn(database, 'users', 'last_sync_fetched', 'INTEGER DEFAULT 0')
+  ensureColumn(database, 'users', 'last_sync_downloaded', 'INTEGER DEFAULT 0')
+  ensureColumn(database, 'users', 'last_sync_result', "TEXT DEFAULT ''")
   ensureColumn(database, 'users', 'live_record', 'INTEGER DEFAULT 0')
   ensureColumn(database, 'users', 'live_check_cron', "TEXT DEFAULT ''")
   ensureColumn(database, 'users', 'live_status', "TEXT DEFAULT 'idle'")

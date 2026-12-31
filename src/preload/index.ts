@@ -121,7 +121,8 @@ const taskAPI = {
 }
 
 const downloadAPI = {
-  start: (taskId: number): Promise<void> => ipcRenderer.invoke('download:start', taskId),
+  start: (taskId: number, options?: { fullSync?: boolean }): Promise<void> =>
+    ipcRenderer.invoke('download:start', taskId, options),
   stop: (taskId: number): Promise<void> => ipcRenderer.invoke('download:stop', taskId),
   isRunning: (taskId: number): Promise<boolean> => ipcRenderer.invoke('download:isRunning', taskId),
   onProgress: (callback: (progress: DownloadProgress) => void): (() => void) => {
@@ -133,11 +134,26 @@ const downloadAPI = {
 }
 
 const syncAPI = {
-  start: (userId: number): Promise<void> => ipcRenderer.invoke('sync:start', userId),
+  start: (userId: number, options?: { fullSync?: boolean }): Promise<void> =>
+    ipcRenderer.invoke('sync:start', userId, options),
   stop: (userId: number): Promise<void> => ipcRenderer.invoke('sync:stop', userId),
   isRunning: (userId: number): Promise<boolean> => ipcRenderer.invoke('sync:isRunning', userId),
   getAnySyncing: (): Promise<number | null> => ipcRenderer.invoke('sync:getAnySyncing'),
   getAllSyncing: (): Promise<number[]> => ipcRenderer.invoke('sync:getAllSyncing'),
+  startBatch: (
+    userIds: number[],
+    options?: { fullSync?: boolean }
+  ): Promise<BatchSyncStartResult> =>
+    ipcRenderer.invoke('sync:startBatch', userIds, options),
+  stopBatch: (batchId: string): Promise<BatchSyncStopResult> =>
+    ipcRenderer.invoke('sync:stopBatch', batchId),
+  getBatchState: (): Promise<BatchSyncProgress | null> => ipcRenderer.invoke('sync:getBatchState'),
+  onBatchProgress: (callback: (progress: BatchSyncProgress) => void): (() => void) => {
+    const handler = (_event: Electron.IpcRendererEvent, progress: BatchSyncProgress): void =>
+      callback(progress)
+    ipcRenderer.on('sync:batchProgress', handler)
+    return () => ipcRenderer.removeListener('sync:batchProgress', handler)
+  },
   validateCron: (expression: string): Promise<boolean> =>
     ipcRenderer.invoke('sync:validateCron', expression),
   updateUserSchedule: (userId: number): Promise<void> =>
@@ -158,6 +174,17 @@ const schedulerAPI = {
   },
   getLogs: (): Promise<SchedulerLog[]> => ipcRenderer.invoke('scheduler:getLogs'),
   clearLogs: (): Promise<void> => ipcRenderer.invoke('scheduler:clearLogs')
+}
+
+const syncLogAPI = {
+  getRecent: (filter?: SyncLogFilter): Promise<SyncLogEntry[]> =>
+    ipcRenderer.invoke('syncLog:getRecent', filter),
+  onLog: (callback: (entry: SyncLogEntry) => void): (() => void) => {
+    const handler = (_event: Electron.IpcRendererEvent, entry: SyncLogEntry): void =>
+      callback(entry)
+    ipcRenderer.on('syncLog:new', handler)
+    return () => ipcRenderer.removeListener('syncLog:new', handler)
+  }
 }
 
 const collectAPI = {
@@ -509,6 +536,7 @@ const api = {
   download: downloadAPI,
   sync: syncAPI,
   scheduler: schedulerAPI,
+  syncLog: syncLogAPI,
   collect: collectAPI,
   live: liveAPI,
   post: postAPI,

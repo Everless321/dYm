@@ -10,6 +10,7 @@ import {
   type CreateTaskInput
 } from '../database'
 import { startDownloadTask, stopDownloadTask, isTaskRunning } from '../services/download/downloader'
+import { getSyncLogs, type SyncLogFilter } from '../services/sync-log'
 import {
   startUserSync,
   stopUserSync,
@@ -26,6 +27,15 @@ import {
   scheduleCollectSync,
   executeCollectSync
 } from '../services/scheduler'
+
+/** 手动强制全量只认显式 true；省略/false 一律走默认增量 */
+function readFullSync(options: unknown): boolean {
+  return (
+    typeof options === 'object' &&
+    options !== null &&
+    (options as { fullSync?: unknown }).fullSync === true
+  )
+}
 
 export function registerTaskIpc(): void {
   // Task IPC handlers
@@ -63,15 +73,18 @@ export function registerTaskIpc(): void {
   })
 
   // Download IPC handlers
-  ipcMain.handle('download:start', (_event, taskId: number) => {
-    return startDownloadTask(taskId, { source: 'manual' })
+  ipcMain.handle('download:start', (_event, taskId: number, options?: unknown) => {
+    return startDownloadTask(taskId, { source: 'manual', fullSync: readFullSync(options) })
   })
   ipcMain.handle('download:stop', (_event, taskId: number) => stopDownloadTask(taskId))
   ipcMain.handle('download:isRunning', (_event, taskId: number) => isTaskRunning(taskId))
 
+  // 同步日志：任务下载与作者同步共用，重启后仍可查最近记录
+  ipcMain.handle('syncLog:getRecent', (_event, filter?: SyncLogFilter) => getSyncLogs(filter ?? {}))
+
   // Sync IPC handlers
-  ipcMain.handle('sync:start', (_event, userId: number) =>
-    startUserSync(userId, { source: 'manual' })
+  ipcMain.handle('sync:start', (_event, userId: number, options?: unknown) =>
+    startUserSync(userId, { source: 'manual', fullSync: readFullSync(options) })
   )
   ipcMain.handle('sync:stop', (_event, userId: number) => stopUserSync(userId))
   ipcMain.handle('sync:isRunning', (_event, userId: number) => isUserSyncing(userId))

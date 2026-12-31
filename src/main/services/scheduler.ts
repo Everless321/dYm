@@ -1,12 +1,10 @@
 import cron, { type ScheduledTask as CronScheduledTask } from 'node-cron'
-import { BrowserWindow } from 'electron'
 import {
   getAutoSyncUsers,
   getAutoSyncTasks,
   getLiveRecordUsers,
   getScriptSchedules,
   getScriptSchedule,
-  getSetting,
   getUserById,
   getTaskById,
   updateTaskLastSyncAt,
@@ -27,33 +25,23 @@ import {
 import { checkAndRecordUser, isRecordingLive, stopLiveRecording } from './live/recorder'
 import { runScript, isScriptRunning } from './scripts/runner'
 import { getScriptName } from './scripts/loader'
-import { SyncQueue } from './sync-queue'
+import { SCHEDULE_SYNC_OWNER, userSyncQueue } from './download/shared-sync-queue'
+import { clearSchedulerLogs, emitSyncLog, getSchedulerLogs, type SchedulerLog } from './sync-log'
 
-export interface SchedulerLog {
-  timestamp: number
-  level: 'info' | 'warn' | 'error'
-  message: string
-  type: 'user' | 'task' | 'system'
-  targetName?: string
-}
+export type { SchedulerLog }
+export { clearSchedulerLogs, getSchedulerLogs }
 
-const MAX_LOG_BUFFER_SIZE = 500
-const logBuffer: SchedulerLog[] = []
-
+/** 调度器日志统一投递到共享日志源（脱敏/限量/批量落盘/广播由 sync-log 负责） */
 function sendSchedulerLog(log: Omit<SchedulerLog, 'timestamp'>): void {
-  const fullLog: SchedulerLog = { ...log, timestamp: Date.now() }
-
-  // 保存到缓冲区
-  logBuffer.unshift(fullLog)
-  if (logBuffer.length > MAX_LOG_BUFFER_SIZE) {
-    logBuffer.pop()
-  }
-
-  // 发送到前端
-  const windows = BrowserWindow.getAllWindows()
-  for (const win of windows) {
-    win.webContents.send('scheduler:log', fullLog)
-  }
+  emitSyncLog({
+    scope: log.type,
+    level: log.level,
+    stage: 'scheduler',
+    message: log.message,
+    taskName: log.type === 'task' ? log.targetName : undefined,
+    userNickname: log.type === 'user' ? log.targetName : undefined,
+    targetName: log.targetName
+  })
 
   // 输出到终端
   const prefix = `[Scheduler]`
@@ -65,14 +53,6 @@ function sendSchedulerLog(log: Omit<SchedulerLog, 'timestamp'>): void {
   } else {
     console.log(prefix, msg)
   }
-}
-
-export function getSchedulerLogs(): SchedulerLog[] {
-  return [...logBuffer]
-}
-
-export function clearSchedulerLogs(): void {
-  logBuffer.length = 0
 }
 
 interface ScheduledUserTask {
@@ -89,43 +69,6 @@ const scheduledUserTasks: Map<number, ScheduledUserTask> = new Map()
 const scheduledDownloadTasks: Map<number, ScheduledDownloadTask> = new Map()
 const scheduledLiveTasks: Map<number, ScheduledUserTask> = new Map()
 
-// 定时同步排队：到点的作者统一进队列，按并发数逐个跑，跑完间隔一段（±50% 抖动）再开下一个，
-// 避免同一整点的几十个作者同时请求抖音被风控
-const DEFAULT_SCHEDULE_CONCURRENCY = 1
-const MAX_SCHEDULE_CONCURRENCY = 5
-const DEFAULT_SCHEDULE_GAP_SECONDS = 15
-const MAX_SCHEDULE_GAP_SECONDS = 600
-
-function readIntSetting(key: string, fallback: number, min: number, max: number): number {
-  const raw = getSetting(key)
-  if (raw === null || raw.trim() === '') return fallback
-  const n = Math.trunc(Number(raw))
-  return Number.isFinite(n) ? Math.min(Math.max(n, min), max) : fallback
-}
-
-const userSyncQueue = new SyncQueue({
-  concurrency: () =>
-    readIntSetting(
-      'schedule_sync_concurrency',
-      DEFAULT_SCHEDULE_CONCURRENCY,
-      1,
-      MAX_SCHEDULE_CONCURRENCY
-    ),
-  gapMs: () =>
-    readIntSetting(
-      'schedule_sync_gap_seconds',
-      DEFAULT_SCHEDULE_GAP_SECONDS,
-      0,
-      MAX_SCHEDULE_GAP_SECONDS
-    ) * 1000,
-  run: async (userId) => {
-    // 排队期间作者可能被删除或关掉了自动同步，以执行时的最新状态为准
-    const user = getUserById(userId)
-    if (!user || !user.auto_sync) return
-    await executeUserSync(user)
-  }
-})
-
 function enqueueScheduledSync(user: DbUser): void {
   if (isUserSyncing(user.id)) {
     sendSchedulerLog({
@@ -137,7 +80,17 @@ function enqueueScheduledSync(user: DbUser): void {
     return
   }
   const ahead = userSyncQueue.pendingCount
-  if (!userSyncQueue.enqueue(user.id)) return // 已在队列里，本轮不重复排
+  const accepted = userSyncQueue.enqueue({
+    userId: user.id,
+    owner: SCHEDULE_SYNC_OWNER,
+    run: async () => {
+      // 排队期间作者可能被删除或关掉了自动同步，以执行时的最新状态为准
+      const latest = getUserById(user.id)
+      if (!latest || !latest.auto_sync) return
+      await executeUserSync(latest)
+    }
+  })
+  if (!accepted) return // 已在队列里（含批次排队/执行中），本轮不重复排
   if (ahead > 0) {
     sendSchedulerLog({
       level: 'info',
@@ -761,7 +714,8 @@ export function stopScheduler(): void {
     unscheduleScript(scriptId)
   }
   unscheduleCollectSync()
-  userSyncQueue.clear()
+  // 只取消定时归属的排队任务；手动批次按各自 batchId 隔离，不能在这里被清掉
+  userSyncQueue.cancelPending(SCHEDULE_SYNC_OWNER)
   sendSchedulerLog({ level: 'info', message: '所有定时任务已停止', type: 'system' })
 }
 

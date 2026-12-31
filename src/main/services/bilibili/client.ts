@@ -40,6 +40,16 @@ export class BilibiliRiskControlError extends Error {
   }
 }
 
+/** B 站接口返回了明确的业务错误码（区别于 HTTP/网络/风控错误）。 */
+export class BilibiliApiError extends Error {
+  readonly code: number
+  constructor(code: number, message: string) {
+    super(message)
+    this.name = 'BilibiliApiError'
+    this.code = code
+  }
+}
+
 function markRiskControl(reason: string): never {
   riskUntil = Date.now() + RISK_COOLDOWN_MS
   throw new BilibiliRiskControlError(
@@ -300,7 +310,11 @@ export async function biliData<T>(url: string, referer = 'https://www.bilibili.c
   const body = (await biliRequest(url, referer)) as Envelope<T>
   if (body.code !== undefined && RISK_CODES.has(body.code)) markRiskControl(String(body.code))
   if (body.code !== 0 || body.data == null) {
-    throw new Error(body.message || `哔哩哔哩接口错误 ${body.code ?? 'unknown'}`)
+    const code = typeof body.code === 'number' ? body.code : -1
+    throw new BilibiliApiError(
+      code,
+      body.message || `哔哩哔哩接口错误 ${body.code ?? 'unknown'}`
+    )
   }
   return body.data
 }

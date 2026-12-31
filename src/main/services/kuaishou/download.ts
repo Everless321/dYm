@@ -5,9 +5,11 @@ import { createPost, getPostByAwemeId, getSetting, type DbUser } from '../../dat
 import { getDownloadPath } from '../media'
 import { emitPostDownloaded } from '../scripts/emit'
 import { isBackfillLimitMode } from '../download/limit-mode'
+import { createIncrementalScan } from '../download/incremental'
 import { runWithConcurrency } from '../../utils/concurrency'
 import { kuaishouAwemeId } from '../../../shared/platforms'
 import { fetchKuaishouFeedPage, fetchKuaishouWork } from './client'
+import { isKuaishouPinnedWork } from './pin'
 import {
   KuaishouCooldownError,
   kuaishouCooldownLeft,
@@ -25,12 +27,20 @@ export interface KuaishouDownloadHooks {
   concurrency: number
   isAborted: () => boolean
   source?: 'task' | 'sync' | 'single'
+  /** 手动强制全量：true 时绕过增量提前结束；默认（缺省/false）增量 */
+  fullSync?: boolean
+  /** 同一创作者下区分不同任务策略，避免增量锚点互相覆盖；同步用 'sync'，任务用 `task:<id>` */
+  scope?: string
   onProgress?: (event: {
     current: number
     total: number
     downloaded: number
     skipped: number
     message: string
+    /** 本次已从平台获取 / 列举的作品数（含已下载而跳过的） */
+    fetched?: number
+    /** 当前阶段：fetch = 翻页列举投稿，download = 下载作品 */
+    phase?: 'fetch' | 'download'
   }) => void
 }
 
@@ -70,6 +80,8 @@ export async function downloadKuaishouCreator(
     total: 0,
     downloaded: 0,
     skipped: 0,
+    fetched: 0,
+    phase: 'fetch',
     message: `正在获取 ${user.nickname} 的投稿...`
   })
   const limit = hooks.limit > 0 ? hooks.limit : 0
@@ -78,6 +90,14 @@ export async function downloadKuaishouCreator(
   let examined = 0
   let pcursor = ''
   let quotaWaits = 0
+  const scan = createIncrementalScan({
+    platform: 'kuaishou',
+    secUid: user.sec_uid,
+    fullSync: hooks.fullSync === true,
+    scope: hooks.scope
+  })
+  let reachedBoundary = false
+  let naturalEnd = false
   const enough = (): boolean =>
     limit > 0 && (backfill ? pending.length >= limit : examined >= limit)
   while (!hooks.isAborted()) {
@@ -85,7 +105,10 @@ export async function downloadKuaishouCreator(
     try {
       page = await fetchKuaishouFeedPage(user.uid, pcursor)
     } catch (error) {
-      if (!(error instanceof KuaishouCooldownError)) throw error
+      if (!(error instanceof KuaishouCooldownError)) {
+        scan.markIncomplete(error instanceof Error ? error.message : 'fetch-failed')
+        throw error
+      }
       // 限流：等冷却结束，从同一页接着翻
       if (error.kind === 'quota' && quotaWaits < MAX_QUOTA_WAITS) {
         quotaWaits += 1
@@ -94,19 +117,28 @@ export async function downloadKuaishouCreator(
           total: 0,
           downloaded: 0,
           skipped,
+          fetched: skipped + pending.length,
+          phase: 'fetch',
           message: `快手限流，已看过 ${examined} 个投稿，约 ${Math.ceil(kuaishouCooldownLeft() / 60_000)} 分钟后接着翻`
         })
         await waitKuaishouCooldown(hooks.isAborted)
         continue
       }
       // 验证码或连续限流只封接口，已经列出来的作品还能下；一个都没列出就直接失败
+      scan.markIncomplete(error.message)
       if (pending.length === 0) throw error
       notice = error.message
       break
     }
     quotaWaits = 0
+    let pageTruncated = false
     for (const work of page.works) {
-      if (enough()) break
+      if (hooks.isAborted() || enough()) {
+        pageTruncated = true
+        break
+      }
+      // 每个实际取回的作品都先记下（含置顶），本地已有判断照旧
+      scan.visit(work.workId, isKuaishouPinnedWork(work))
       examined += 1
       if (getPostByAwemeId(kuaishouAwemeId(work.workId))) {
         skipped += 1
@@ -114,11 +146,31 @@ export async function downloadKuaishouCreator(
       }
       pending.push(work)
     }
-    if (enough() || page.finished || page.works.length === 0) break
+    // 平台确认没有下一页才算自然末尾；限额/取消在页中停下的本页不参与边界判定
+    naturalEnd = !pageTruncated && (page.finished || page.works.length === 0)
+    const pageStop = scan.endPage({ endOfList: naturalEnd, truncated: pageTruncated })
+    hooks.onProgress?.({
+      current: 0,
+      total: 0,
+      downloaded: 0,
+      skipped,
+      fetched: skipped + pending.length,
+      phase: 'fetch',
+      message: `已获取 ${skipped + pending.length} 个投稿...`
+    })
+    if (pageTruncated) {
+      scan.markIncomplete(hooks.isAborted() ? 'cancelled' : 'limit')
+      break
+    }
+    if (pageStop) reachedBoundary = true
+    if (pageStop || naturalEnd || enough()) break
     pcursor = page.pcursor
   }
 
-  if (hooks.isAborted()) return { downloaded: 0, skipped, aborted: true }
+  if (hooks.isAborted()) {
+    scan.markIncomplete('cancelled')
+    return { downloaded: 0, skipped, aborted: true }
+  }
 
   let downloaded = 0
   let finished = 0
@@ -128,6 +180,8 @@ export async function downloadKuaishouCreator(
     total,
     downloaded,
     skipped,
+    fetched: skipped + total,
+    phase: 'download',
     message: total === 0 ? `${user.nickname} 没有新的投稿` : `准备下载 ${total} 个投稿`
   })
   await runWithConcurrency(
@@ -143,12 +197,25 @@ export async function downloadKuaishouCreator(
           total,
           downloaded,
           skipped,
+          fetched: skipped + total,
+          phase: 'download',
           message: `已完成 ${finished}/${total}`
         })
       }
     }
   )
-  return { downloaded, skipped, aborted: hooks.isAborted(), notice }
+  const aborted = hooks.isAborted()
+  if (aborted) {
+    scan.markIncomplete('cancelled')
+  } else if (notice) {
+    scan.markIncomplete(notice)
+  } else if (downloaded < total) {
+    scan.markIncomplete('download-failed')
+  } else if (reachedBoundary || naturalEnd) {
+    // 只有无失败/取消/截断、全部下载成功，且到达历史边界或自然末尾才落盘锚点
+    scan.commit()
+  }
+  return { downloaded, skipped, aborted, notice }
 }
 
 /** 下载一条作品并入库。失败时删掉目录，返回 false */

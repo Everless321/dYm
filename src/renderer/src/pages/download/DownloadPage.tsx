@@ -1,6 +1,6 @@
 import { Page, PageBody } from '@/components/layout/Page'
 import { PageHeader } from '@/components/layout/PageHeader'
-import { useState, useEffect, useMemo, useCallback } from 'react'
+import { useState, useEffect, useMemo, useCallback, useRef } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { toast } from 'sonner'
 import {
@@ -18,7 +18,10 @@ import {
   Timer,
   X,
   Play,
+  Copy,
+  Eraser,
   RotateCw,
+  RotateCcw,
   Square
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
@@ -34,12 +37,74 @@ import { Dialog, DialogContent, DialogFooter } from '@/components/ui/dialog'
 import { formatUnixTime } from '@/lib/format'
 
 const PAGE_SIZE = 10
+const LOG_DISPLAY_LIMIT = 200
 
 const statusConfig = {
   pending: { label: '待执行', icon: Clock, color: 'text-[#6E6E73]', bg: 'bg-[#F2F2F4]' },
   running: { label: '执行中', icon: Loader2, color: 'text-[#0A84FF]', bg: 'bg-[#E8F0FE]' },
   completed: { label: '已完成', icon: CheckCircle2, color: 'text-green-600', bg: 'bg-green-50' },
   failed: { label: '失败', icon: XCircle, color: 'text-red-600', bg: 'bg-red-50' }
+}
+
+const logLevelStyle: Record<SyncLogEntry['level'], { row: string; badge: string; label: string }> =
+  {
+    info: { row: 'text-[#6E6E73]', badge: 'bg-[#F2F2F4] text-[#6E6E73]', label: '信息' },
+    success: { row: 'text-green-700', badge: 'bg-green-50 text-green-700', label: '成功' },
+    warn: { row: 'text-amber-700', badge: 'bg-amber-50 text-amber-700', label: '警告' },
+    error: { row: 'text-red-600', badge: 'bg-red-50 text-red-600', label: '失败' }
+  }
+
+const logStageLabels: Record<string, string> = {
+  'task-start': '开始任务',
+  'task-user-start': '开始处理用户',
+  'task-download': '下载进度',
+  'task-user-done': '用户完成',
+  'task-user-cancelled': '用户取消',
+  'task-user-failed': '用户失败',
+  'task-done': '任务完成',
+  'task-failed': '任务失败',
+  'task-cancelled': '任务取消',
+  'sync-start': '开始同步',
+  'sync-fetch': '获取作品',
+  'sync-download': '下载进度',
+  'sync-done': '同步完成',
+  'sync-failed': '同步失败',
+  'sync-cancelled': '同步取消',
+  scheduler: '定时调度'
+}
+
+function formatLogTime(timestamp: number): string {
+  const date = new Date(timestamp)
+  const pad = (value: number): string => String(value).padStart(2, '0')
+  return `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`
+}
+
+function formatLogCounts(entry: SyncLogEntry): string {
+  if (!entry.counts) return ''
+  const parts: string[] = []
+  if (entry.counts.success !== undefined) parts.push(`成功 ${entry.counts.success}`)
+  if (entry.counts.failed !== undefined) parts.push(`失败 ${entry.counts.failed}`)
+  if (entry.counts.skipped !== undefined) parts.push(`跳过 ${entry.counts.skipped}`)
+  if (entry.counts.fetched !== undefined) parts.push(`获取 ${entry.counts.fetched}`)
+  if (entry.counts.total !== undefined) parts.push(`目标 ${entry.counts.total}`)
+  return parts.join(' · ')
+}
+
+function formatLogTarget(entry: SyncLogEntry): string {
+  if (entry.scope === 'task') {
+    return `任务 · ${entry.taskName || (entry.taskId !== undefined ? `#${entry.taskId}` : '未知')}`
+  }
+  if (entry.scope === 'user') {
+    return `作者 · ${entry.userNickname || (entry.userId !== undefined ? `#${entry.userId}` : '未知')}`
+  }
+  return '系统'
+}
+
+function formatLogLine(entry: SyncLogEntry): string {
+  const stage = logStageLabels[entry.stage] || entry.stage
+  const counts = formatLogCounts(entry)
+  const level = logLevelStyle[entry.level]?.label || entry.level
+  return `[${formatLogTime(entry.timestamp)}] [${formatLogTarget(entry)}] [${level}] [${stage}] ${entry.message}${counts ? `（${counts}）` : ''}`
 }
 
 export default function DownloadPage() {
@@ -57,6 +122,9 @@ export default function DownloadPage() {
   const [loading, setLoading] = useState(false)
   const [currentPage, setCurrentPage] = useState(1)
   const [startingIds, setStartingIds] = useState<Set<number>>(new Set())
+  const [logs, setLogs] = useState<SyncLogEntry[]>([])
+  const [logFilter, setLogFilter] = useState('all')
+  const logScrollRef = useRef<HTMLDivElement | null>(null)
 
   const loadTasks = useCallback(async () => {
     try {
@@ -81,23 +149,60 @@ export default function DownloadPage() {
     loadUsers()
   }, [loadTasks, loadUsers])
 
+  // 最近同步日志（含重启前保存的记录）与任务进度实时更新
   useEffect(() => {
-    const unsubscribe = window.api.download.onProgress((p) => {
-      if (p.status === 'running') {
-        setTasks((prev) =>
-          prev.some((t) => t.id === p.taskId && t.status !== 'running')
-            ? prev.map((t) => (t.id === p.taskId ? { ...t, status: 'running' } : t))
-            : prev
-        )
-      } else if (p.status === 'completed') {
-        toast.success(p.message)
-        void loadTasks()
-      } else if (p.status === 'failed') {
-        toast.error(p.message)
+    let cancelled = false
+    window.api.syncLog
+      .getRecent({ limit: LOG_DISPLAY_LIMIT })
+      .then((data) => {
+        if (cancelled) return
+        setLogs((live) => {
+          const byId = new Map([...data, ...live].map((entry) => [entry.id, entry]))
+          return [...byId.values()].slice(-LOG_DISPLAY_LIMIT)
+        })
+      })
+      .catch((error) => {
+        toast.error(`加载最近日志失败: ${(error as Error).message}`)
+      })
+    const offLog = window.api.syncLog.onLog((entry) => {
+      setLogs((prev) => {
+        if (prev.some((log) => log.id === entry.id)) return prev
+        return [...prev, entry].slice(-LOG_DISPLAY_LIMIT)
+      })
+    })
+    const offProgress = window.api.download.onProgress((progress) => {
+      const nextStatus =
+        progress.status === 'running'
+          ? 'running'
+          : progress.status === 'completed'
+            ? 'completed'
+            : 'failed'
+      setTasks((prev) =>
+        prev.some((task) => task.id === progress.taskId && task.status !== nextStatus)
+          ? prev.map((task) =>
+              task.id === progress.taskId
+                ? { ...task, status: nextStatus as DbTaskWithUsers['status'] }
+                : task
+            )
+          : prev
+      )
+      if (progress.status !== 'running') {
+        setStartingIds((prev) => {
+          if (!prev.has(progress.taskId)) return prev
+          const next = new Set(prev)
+          next.delete(progress.taskId)
+          return next
+        })
+        if (progress.status === 'completed') toast.success(progress.message)
+        else if (progress.status === 'failed') toast.error(progress.message)
         void loadTasks()
       }
     })
-    return () => unsubscribe()
+    return () => {
+      cancelled = true
+      offLog()
+      offProgress()
+    }
   }, [loadTasks])
 
   const failedTasks = useMemo(() => tasks.filter((t) => t.status === 'failed'), [tasks])
@@ -113,6 +218,66 @@ export default function DownloadPage() {
   useEffect(() => {
     if (currentPage !== safePage) setCurrentPage(safePage)
   }, [currentPage, safePage])
+
+  const taskFilterOptions = useMemo(() => {
+    const map = new Map<number, string>()
+    for (const task of tasks) map.set(task.id, task.name)
+    for (const log of logs) {
+      if (log.scope === 'task' && log.taskId !== undefined && !map.has(log.taskId)) {
+        map.set(log.taskId, log.taskName || `任务 #${log.taskId}`)
+      }
+    }
+    return Array.from(map, ([id, name]) => ({ id, name }))
+  }, [tasks, logs])
+
+  const visibleLogs = useMemo(() => {
+    if (logFilter === 'all') return logs
+    if (logFilter === 'user') return logs.filter((log) => log.scope === 'user')
+    if (logFilter.startsWith('task:')) {
+      const taskId = Number(logFilter.slice('task:'.length))
+      return logs.filter((log) => log.scope === 'task' && log.taskId === taskId)
+    }
+    return logs
+  }, [logs, logFilter])
+
+  // 新日志到达时滚到底部
+  useEffect(() => {
+    const el = logScrollRef.current
+    if (el) el.scrollTop = el.scrollHeight
+  }, [visibleLogs])
+
+  const handleCopyLogs = async (): Promise<void> => {
+    if (visibleLogs.length === 0) {
+      toast.info('当前没有可复制的日志')
+      return
+    }
+    const text = visibleLogs.map(formatLogLine).join('\n')
+    try {
+      await navigator.clipboard.writeText(text)
+      toast.success(`已复制 ${visibleLogs.length} 条日志`)
+    } catch {
+      try {
+        const textarea = document.createElement('textarea')
+        textarea.value = text
+        textarea.style.position = 'fixed'
+        textarea.style.opacity = '0'
+        document.body.appendChild(textarea)
+        textarea.select()
+        const ok = document.execCommand('copy')
+        document.body.removeChild(textarea)
+        if (!ok) throw new Error('copy failed')
+        toast.success(`已复制 ${visibleLogs.length} 条日志`)
+      } catch {
+        toast.error('复制失败，请手动选择日志文本')
+      }
+    }
+  }
+
+  // 只清空界面显示，不动任务、定时设置与已持久化的最近记录
+  const handleClearLogDisplay = (): void => {
+    setLogs([])
+    toast.success('已清空日志显示（不影响任务与已保存记录）')
+  }
 
   const generateTaskName = (userIds: number[]) => {
     if (userIds.length === 0) return ''
@@ -232,14 +397,19 @@ export default function DownloadPage() {
     }
   }
 
-  const handleStartTask = (task: DbTaskWithUsers): void => {
+  const handleStartTask = (task: DbTaskWithUsers, fullSync = false): void => {
     if (task.status === 'running' || startingIds.has(task.id)) return
     setStartingIds((prev) => new Set(prev).add(task.id))
+    // 立即执行沿用任务当前的范围与配置，不修改 auto_sync / sync_cron
     void window.api.download
-      .start(task.id)
+      .start(task.id, { fullSync })
       .catch((error) => {
         const message = (error as Error).message || '启动任务失败'
-        toast.error(message, { id: `task-start-error-${message}` })
+        if (message.includes('正在执行中')) {
+          toast.info('任务正在执行中，未重复启动')
+        } else {
+          toast.error(message, { id: `task-start-error-${message}` })
+        }
         void loadTasks()
       })
       .finally(() => {
@@ -310,7 +480,7 @@ export default function DownloadPage() {
             <div className="w-24 text-center">状态</div>
             <div className="w-32 text-center">定时同步</div>
             <div className="w-32 text-center">创建时间</div>
-            <div className="w-44 text-right">操作</div>
+            <div className="w-52 text-right">操作</div>
           </div>
 
           {/* Table Body */}
@@ -379,7 +549,7 @@ export default function DownloadPage() {
                     {formatUnixTime(task.created_at)}
                   </div>
                   <div
-                    className={`w-44 flex items-center justify-end gap-1 transition-opacity ${
+                    className={`w-52 flex items-center justify-end gap-1 transition-opacity ${
                       task.status === 'failed' || task.status === 'running'
                         ? 'opacity-100'
                         : 'opacity-60 group-hover:opacity-100'
@@ -416,9 +586,31 @@ export default function DownloadPage() {
                         className="h-8 w-8 text-[#6E6E73] hover:text-[#0A84FF]"
                         onClick={() => handleStartTask(task)}
                         disabled={startingIds.has(task.id)}
-                        title="开始下载"
+                        title="立即执行一次（沿用当前范围与配置，不改变定时与启用状态）"
+                        aria-label={`立即执行一次：${task.name}`}
                       >
-                        <Play className="h-4 w-4" />
+                        {startingIds.has(task.id) ? (
+                          <Loader2 className="h-4 w-4 animate-spin" />
+                        ) : (
+                          <Play className="h-4 w-4" />
+                        )}
+                      </Button>
+                    )}
+                    {task.status !== 'running' && (
+                      <Button
+                        variant="ghost"
+                        size="icon"
+                        className="h-8 w-8 text-[#6E6E73] hover:text-[#0A84FF]"
+                        onClick={() => handleStartTask(task, true)}
+                        disabled={startingIds.has(task.id)}
+                        title="全量执行一次（忽略增量边界，沿用当前范围与配置，不改变定时与启用状态）"
+                        aria-label={`全量执行一次：${task.name}`}
+                      >
+                        {startingIds.has(task.id) ? (
+                          <Loader2 className="h-4 w-4 animate-spin" />
+                        ) : (
+                          <RotateCcw className="h-4 w-4" />
+                        )}
                       </Button>
                     )}
                     <Button
@@ -484,6 +676,91 @@ export default function DownloadPage() {
               </div>
             </div>
           )}
+        </div>
+
+        {/* 实时同步日志：列表下滚动显示，按任务筛选 / 复制 / 只清空显示 */}
+        <div className="bg-white rounded-2xl border border-[#E5E5E7] shadow-sm overflow-hidden">
+          <div className="min-h-14 flex flex-wrap items-center justify-between gap-2 px-5 py-2 border-b border-[#E5E5E7]">
+            <div className="flex items-center gap-3">
+              <span className="text-base font-semibold text-[#1D1D1F]">同步日志</span>
+              <span className="text-[13px] text-[#A1A1A6]">({visibleLogs.length})</span>
+              <span className="text-xs text-[#A1A1A6]">实时滚动，保留最近记录</span>
+            </div>
+            <div className="flex items-center gap-2">
+              <select
+                value={logFilter}
+                onChange={(event) => setLogFilter(event.target.value)}
+                aria-label="按任务筛选日志"
+                className="h-9 rounded-lg border border-[#E5E5E7] bg-white px-3 text-sm text-[#1D1D1F] outline-none focus:border-[#0A84FF]"
+              >
+                <option value="all">全部任务</option>
+                <option value="user">作者同步</option>
+                {taskFilterOptions.map((task) => (
+                  <option key={task.id} value={`task:${task.id}`}>
+                    {task.name}
+                  </option>
+                ))}
+              </select>
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => void handleCopyLogs()}
+                disabled={visibleLogs.length === 0}
+                className="h-9 border-[#E5E5E7]"
+                aria-label="复制当前显示的日志"
+              >
+                <Copy className="h-4 w-4 mr-1.5" />
+                复制
+              </Button>
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={handleClearLogDisplay}
+                disabled={logs.length === 0}
+                title="只清空当前显示，不影响任务与已保存记录"
+                className="h-9 border-[#E5E5E7]"
+                aria-label="清空日志显示"
+              >
+                <Eraser className="h-4 w-4 mr-1.5" />
+                清空显示
+              </Button>
+            </div>
+          </div>
+          <div
+            ref={logScrollRef}
+            className="h-72 overflow-y-auto bg-[#FAFAFC] px-4 py-3 font-mono text-xs leading-6"
+            aria-label="同步日志列表"
+          >
+            {visibleLogs.length === 0 ? (
+              <div className="h-full flex items-center justify-center text-[#A1A1A6]">暂无日志</div>
+            ) : (
+              visibleLogs.map((entry) => {
+                const style = logLevelStyle[entry.level] || logLevelStyle.info
+                const counts = formatLogCounts(entry)
+                return (
+                  <div
+                    key={entry.id}
+                    className={`flex items-start gap-2 rounded px-1 py-0.5 ${style.row}`}
+                  >
+                    <span className="shrink-0 text-[#A1A1A6]">
+                      {formatLogTime(entry.timestamp)}
+                    </span>
+                    <span
+                      className={`shrink-0 rounded px-1 text-[11px] font-sans font-medium ${style.badge}`}
+                    >
+                      {style.label}
+                    </span>
+                    <span className="shrink-0">[{formatLogTarget(entry)}]</span>
+                    <span className="shrink-0 font-medium">
+                      {logStageLabels[entry.stage] || entry.stage}
+                    </span>
+                    <span className="min-w-0 break-all">{entry.message}</span>
+                    {counts && <span className="shrink-0 text-[#6E6E73]">（{counts}）</span>}
+                  </div>
+                )
+              })
+            )}
+          </div>
         </div>
       </PageBody>
 

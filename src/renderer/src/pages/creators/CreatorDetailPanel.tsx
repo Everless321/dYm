@@ -6,6 +6,7 @@ import {
   Play,
   Radio,
   RefreshCw,
+  RotateCcw,
   ScanSearch,
   Square,
   Trash2,
@@ -29,6 +30,7 @@ interface CreatorDetailPanelProps {
   onEdit: (user: DbUser) => void
   onDelete: (user: DbUser) => void
   onStartSync: (user: DbUser) => void
+  onStartFullSync?: (user: DbUser) => void
   onStopSync: (userId: number) => void
   onClose: () => void
 }
@@ -53,6 +55,7 @@ export function CreatorDetailPanel({
   onEdit,
   onDelete,
   onStartSync,
+  onStartFullSync,
   onStopSync,
   onClose
 }: CreatorDetailPanelProps): React.JSX.Element {
@@ -168,7 +171,7 @@ export function CreatorDetailPanel({
             <X size={16} />
           </button>
         </div>
-        <div className="mt-3 flex gap-2">
+        <div className="mt-3 flex flex-wrap gap-2">
           <Button variant="outline" size="sm" onClick={() => onEdit(user)} className="flex-1">
             <Pencil size={13} className="mr-1" /> 编辑
           </Button>
@@ -190,13 +193,26 @@ export function CreatorDetailPanel({
               <Square size={13} className="mr-1" /> 停止同步
             </Button>
           ) : (
-            <Button
-              size="sm"
-              onClick={() => onStartSync(user)}
-              className="flex-1 bg-[#0A84FF] text-white"
-            >
-              <Play size={13} className="mr-1" /> 开始同步
-            </Button>
+            <>
+              <Button
+                size="sm"
+                onClick={() => onStartSync(user)}
+                className="flex-1 bg-[#0A84FF] text-white"
+              >
+                <Play size={13} className="mr-1" /> 开始同步
+              </Button>
+              {onStartFullSync && (
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => onStartFullSync(user)}
+                  className="flex-1"
+                  title="忽略增量边界，完整重扫（仍受原筛选与下载上限约束）"
+                >
+                  <RotateCcw size={13} className="mr-1" /> 全量同步
+                </Button>
+              )}
+            </>
           )}
         </div>
       </div>

@@ -9,6 +9,23 @@ import { formatMillisTime } from '@/lib/format'
 type LogFilter = 'all' | 'user' | 'task' | 'system'
 
 const LOGS_PAGE_SIZE = 50
+const MAX_LOGS = 500
+
+function schedulerLogKey(log: SchedulerLog): string {
+  return log.id ?? `${log.timestamp}-${log.type}-${log.targetName ?? ''}-${log.message}`
+}
+
+/** 按 id 合并去重并按时间倒序截断，避免历史接口与实时推送把同一条显示两次 */
+function mergeSchedulerLogs(...groups: SchedulerLog[][]): SchedulerLog[] {
+  const byKey = new Map<string, SchedulerLog>()
+  for (const group of groups) {
+    for (const log of group) {
+      const key = schedulerLogKey(log)
+      if (!byKey.has(key)) byKey.set(key, log)
+    }
+  }
+  return [...byKey.values()].sort((a, b) => b.timestamp - a.timestamp).slice(0, MAX_LOGS)
+}
 
 export default function LogsPage() {
   const [logs, setLogs] = useState<SchedulerLog[]>([])
@@ -16,18 +33,25 @@ export default function LogsPage() {
   const [visibleCount, setVisibleCount] = useState(LOGS_PAGE_SIZE)
 
   useEffect(() => {
-    // 加载历史日志
+    let cancelled = false
+    // 加载历史日志（与实时日志按 id 合并去重，避免同一条显示两次）
     window.api.scheduler
       .getLogs()
-      .then(setLogs)
+      .then((data) => {
+        if (cancelled) return
+        setLogs((live) => mergeSchedulerLogs(data, live))
+      })
       .catch((error) => {
         toast.error(`加载日志失败: ${(error as Error).message}`)
       })
     // 监听新日志
     const unsubscribe = window.api.scheduler.onLog((log) => {
-      setLogs((prev) => [log, ...prev].slice(0, 500))
+      setLogs((prev) => mergeSchedulerLogs([log], prev))
     })
-    return unsubscribe
+    return () => {
+      cancelled = true
+      unsubscribe()
+    }
   }, [])
 
   // 切换筛选时重置可见条数
@@ -142,7 +166,7 @@ export default function LogsPage() {
               <div className="divide-y divide-[#E5E5E7]">
                 {visibleLogs.map((log) => (
                   <div
-                    key={`${log.timestamp}-${log.type}-${log.targetName ?? ''}-${log.message}`}
+                    key={schedulerLogKey(log)}
                     className="flex items-start gap-4 px-5 py-3 hover:bg-[#F2F2F4]/50 transition-colors"
                   >
                     <div className="flex-shrink-0 mt-0.5">{getLevelIcon(log.level)}</div>

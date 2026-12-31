@@ -219,7 +219,9 @@ export function getAllPosts(
   const offset = (page - 1) * pageSize
 
   const includeHidden = filters?.includeHidden === true
-  if (!includeHidden) {
+  // 按作者精确筛选（作者详情「查看全部」）时不受首页隐藏开关限制；默认浏览仍只显示可见作者
+  const explicitAuthor = Boolean(filters?.secUid)
+  if (!includeHidden && !explicitAuthor) {
     const hasVisible = database
       .prepare('SELECT 1 AS ok FROM users WHERE show_in_home = 1 LIMIT 1')
       .get() as { ok: number } | undefined
@@ -254,9 +256,10 @@ export function getAllPosts(
   // 构建查询（子查询代替把全部 sec_uid 展开成 IN (?,?,…)，可见用户上千时会顶变量上限）。
   // 一元 + 让规划器不要用 idx_posts_sec_uid 再全表临时排序，而是沿排序列索引扫到 LIMIT 即停：
   // 3 万条时首页从 ~11ms 降到 <1ms
-  const conditions: string[] = includeHidden
-    ? []
-    : [`+sec_uid IN (SELECT sec_uid FROM users WHERE show_in_home = 1)`]
+  const conditions: string[] =
+    includeHidden || explicitAuthor
+      ? []
+      : [`+sec_uid IN (SELECT sec_uid FROM users WHERE show_in_home = 1)`]
   const params: unknown[] = []
 
   if (filters?.secUid) {

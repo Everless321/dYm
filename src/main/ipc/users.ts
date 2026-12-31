@@ -1,4 +1,5 @@
 import { ipcMain } from 'electron'
+import { getBatchState, startBatch, stopBatch } from '../services/download/batch-sync'
 import { join } from 'path'
 import { existsSync } from 'fs'
 import { rm } from 'fs/promises'
@@ -20,6 +21,15 @@ import { stopUserSync, isUserSyncing } from '../services/download/syncer'
 import { getLiveOutputPath, stopLiveRecordingAndWait } from '../services/live/recorder'
 import { deleteCloudCopy } from '../services/storage/lifecycle'
 
+/** 手动强制全量只认显式 true；省略/false 一律走默认增量 */
+function readFullSync(options: unknown): boolean {
+  return (
+    typeof options === 'object' &&
+    options !== null &&
+    (options as { fullSync?: unknown }).fullSync === true
+  )
+}
+
 export function registerUserIpc(): void {
   // Douyin IPC handlers
   ipcMain.handle('douyin:getUserProfile', (_event, url: string) => fetchUserProfile(url))
@@ -27,6 +37,12 @@ export function registerUserIpc(): void {
   ipcMain.handle('douyin:parseUrl', (_event, url: string) => parseDouyinUrl(url))
   ipcMain.handle('douyin:getRiskStatus', () => getDouyinRiskStatus())
   ipcMain.handle('douyin:clearRiskStatus', () => clearDouyinRisk())
+
+  ipcMain.handle('sync:startBatch', (_event, ids: unknown, options?: unknown) =>
+    startBatch(ids, { fullSync: readFullSync(options) })
+  )
+  ipcMain.handle('sync:stopBatch', (_event, batchId: unknown) => stopBatch(batchId))
+  ipcMain.handle('sync:getBatchState', () => getBatchState())
 
   // User IPC handlers
   ipcMain.handle('user:getAll', () => getAllUsers())

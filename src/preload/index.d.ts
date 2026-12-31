@@ -106,6 +106,9 @@ declare global {
     auto_sync: number
     sync_cron: string
     last_sync_at: number | null
+    last_sync_fetched: number
+    last_sync_downloaded: number
+    last_sync_result: 'completed' | 'failed' | 'cancelled' | ''
     sync_status: 'idle' | 'syncing' | 'error'
     live_record: number
     live_check_cron: string
@@ -237,15 +240,60 @@ declare global {
     downloadedPosts: number
   }
 
+  interface FullSyncOptions {
+    fullSync?: boolean
+  }
+
   interface DownloadAPI {
-    start: (taskId: number) => Promise<void>
+    start: (taskId: number, options?: FullSyncOptions) => Promise<void>
     stop: (taskId: number) => Promise<void>
     isRunning: (taskId: number) => Promise<boolean>
     onProgress: (callback: (progress: DownloadProgress) => void) => () => void
   }
 
+  type SyncLogScope = 'task' | 'user' | 'system'
+  type SyncLogLevel = 'info' | 'success' | 'warn' | 'error'
+  type SyncLogSource = 'manual' | 'schedule' | 'batch' | 'sync'
+
+  interface SyncLogCounts {
+    success?: number
+    failed?: number
+    skipped?: number
+    fetched?: number
+    total?: number
+  }
+
+  interface SyncLogEntry {
+    id: string
+    timestamp: number
+    scope: SyncLogScope
+    level: SyncLogLevel
+    stage: string
+    message: string
+    taskId?: number
+    taskName?: string
+    userId?: number
+    userNickname?: string
+    targetName?: string
+    source?: SyncLogSource
+    counts?: SyncLogCounts
+  }
+
+  interface SyncLogFilter {
+    scope?: SyncLogScope
+    taskId?: number
+    userId?: number
+    limit?: number
+  }
+
+  interface SyncLogAPI {
+    getRecent: (filter?: SyncLogFilter) => Promise<SyncLogEntry[]>
+    onLog: (callback: (entry: SyncLogEntry) => void) => () => void
+  }
+
   interface SyncProgress {
     userId: number
+    fetchedCount: number
     status: 'syncing' | 'completed' | 'failed' | 'stopped'
     nickname: string
     currentVideo: number
@@ -255,8 +303,42 @@ declare global {
     message: string
   }
 
+  interface BatchSyncStartResult {
+    started: boolean
+    batchId?: string
+    total: number
+    skippedRunning: number
+    reason?: string
+  }
+
+  interface BatchSyncStopResult {
+    stopped: boolean
+    batchId?: string
+    reason?: string
+  }
+
+  interface BatchSyncProgress {
+    batchId: string
+    status: 'running' | 'completed' | 'stopped'
+    total: number
+    processed: number
+    succeeded: number
+    failed: number
+    skipped: number
+    currentUserId: number | null
+    currentNickname: string
+    startedAt: number
+  }
+
   interface SyncAPI {
-    start: (userId: number) => Promise<void>
+    start: (userId: number, options?: FullSyncOptions) => Promise<void>
+    startBatch: (
+      userIds: number[],
+      options?: FullSyncOptions
+    ) => Promise<BatchSyncStartResult>
+    stopBatch: (batchId: string) => Promise<BatchSyncStopResult>
+    getBatchState: () => Promise<BatchSyncProgress | null>
+    onBatchProgress: (callback: (progress: BatchSyncProgress) => void) => () => void
     stop: (userId: number) => Promise<void>
     isRunning: (userId: number) => Promise<boolean>
     getAnySyncing: () => Promise<number | null>
@@ -267,6 +349,7 @@ declare global {
   }
 
   interface SchedulerLog {
+    id?: string
     timestamp: number
     level: 'info' | 'warn' | 'error'
     message: string
@@ -883,6 +966,7 @@ declare global {
     download: DownloadAPI
     sync: SyncAPI
     scheduler: SchedulerAPI
+    syncLog: SyncLogAPI
     collect: CollectAPI
     live: LiveAPI
     post: PostAPI
